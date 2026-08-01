@@ -529,10 +529,22 @@ bool queryViaEthernet(String url, String typeName) {
   String status = client.readStringUntil('\n');     // "HTTP/1.0 200 OK"
   int code = 0; { int sp = status.indexOf(' '); if (sp > 0) code = status.substring(sp + 1).toInt(); }
 
+  // Hard deadline on the whole header phase. client.setTimeout(4000) only
+  // bounds each individual read (a slow/misbehaving server can keep resetting
+  // that per-byte budget by trickling data), so without this the loop below
+  // could stall this single-threaded device indefinitely on a bad response.
+  unsigned long headerDeadline = millis() + 4000;
+  bool headerTimeout = false;
   while (client.connected()) {                        // skip headers to blank line
+    if ((long)(millis() - headerDeadline) >= 0) { headerTimeout = true; break; }
     String line = client.readStringUntil('\n');
     if (line.length() == 0 || line == "\r") break;
     if (line.startsWith("Date:")) captureHttpDate(line);
+  }
+
+  if (headerTimeout) {
+    last_connection_status = "ETH header timeout";
+    icinga_reachable = false; client.stop(); return false;
   }
 
   if (code != 200) {
