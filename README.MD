@@ -23,6 +23,7 @@ icinga-lighthouse turns a LilyGO T-Relay board into a physical alarm system for 
       * **No Bootloops:** Connection failures do not crash the device.
       * **Brownout Protection:** Disabled brownout detector to handle power spikes from relays.
       * **Heap JSON:** Uses dynamic memory allocation to prevent stack overflows.
+      * **Self-healing network fallback:** if every link goes down (Ethernet unplugged and/or WiFi drops), the device raises its own config AP (`icinga-lighthouse-cfg`) so it stays reachable for reconfiguration — this is re-checked live, so it still triggers even after a WiFi hot-standby connection has previously succeeded, and WiFi keeps retrying in the background in the meantime.
   * **Ethernet (W5500) with WiFi fallback:** Auto-detects the LilyGo T-Relay W5500 shield (H671); if present it is used automatically, otherwise the device falls back to WiFi. Selectable in the panel (Auto / Disabled).
   * **Web Configuration Panel:** Fully configurable via a responsive Web UI (WiFi, Ethernet, URLs, Timings, Language).
   * **Multi-language:** Dictionary-based support for **English** and **Polish**.

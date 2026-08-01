@@ -103,9 +103,18 @@ typedef unsigned char byte;
 // ESP object
 class ESPMock {
 public:
-    void restart() { 
+    // Deferred exit: the caller (e.g. handleSave) is still inside an HTTP
+    // handler when this runs, and the mock WebServer only writes the response
+    // to the socket after the handler function returns (see WebServer::dispatch
+    // below). Exiting synchronously here would kill the process before the
+    // client ever receives the "Saved" response. Give it a moment on a
+    // separate thread instead.
+    void restart() {
         std::cout << "[ESP] RESTARTING..." << std::endl;
-        exit(0); 
+        std::thread([]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            exit(0);
+        }).detach();
     }
 };
 static ESPMock ESP;

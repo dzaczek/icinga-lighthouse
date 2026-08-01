@@ -274,9 +274,19 @@ void loop() {
     }
   }
 
-  bool ap_mode = (!eth_active && !wifi_connected_mode);
+  // Try to (re)connect WiFi whenever it's configured and Ethernet isn't
+  // already covering us. This runs regardless of ap_mode below, so the
+  // device keeps attempting recovery on its own once the AP/router returns.
+  if (wifi_connected_mode && !eth_active) ensureWiFiConnection();
+
+  // Live link check, not the boot-time latch: wifi_connected_mode only says
+  // WiFi *has* connected at some point, so use current WiFi.status() too --
+  // otherwise a WiFi drop after a successful boot connection (e.g. in
+  // Ethernet+WiFi hot-standby, once Ethernet also drops) would never raise
+  // the recovery config AP again for the rest of the uptime.
+  bool wifi_up_now = wifi_connected_mode && (WiFi.status() == WL_CONNECTED);
+  bool ap_mode = (!eth_active && !wifi_up_now);
   if (!ap_mode) {
-    if (wifi_connected_mode && !eth_active) ensureWiFiConnection();
     if (networkUp()) {
        // Adaptive cadence: while a fresh problem is still being confirmed
        // (count between 1 and threshold-1) poll fast, so we don't wait a full
@@ -294,8 +304,9 @@ void loop() {
   } else {
     is_network_error = true;
     icinga_reachable = false;
-    // Lost every link (e.g. Ethernet-only and the cable was pulled). Raise the
-    // config AP so the device stays reachable for reconfiguration.
+    // Lost every link (e.g. Ethernet-only and the cable was pulled, or WiFi
+    // hot-standby dropped after connecting once). Raise the config AP so the
+    // device stays reachable for reconfiguration.
     if (!config_ap_active) {
       WiFi.softAP("icinga-lighthouse-cfg", "admin123");
       config_ap_active = true;
@@ -627,7 +638,7 @@ String base64Encode(String in) {
   String out; int val = 0, bits = -6;
   for (int i = 0; i < (int)in.length(); i++) {
     val = (val << 8) + (unsigned char)in[i]; bits += 8;
-    while (bits >= 0) { out += t[(val >> bits) & 0x3F]; bits -= 8; }
+    while (bits >= 0) { out += t[(val >> bits) & 0x3F]; bits -= 6; }
   }
   if (bits > -6) out += t[((val << 8) >> (bits + 8)) & 0x3F];
   while (out.length() % 4) out += '=';
@@ -808,11 +819,11 @@ void handleSave() {
   n_fing.trim();
   preferences.putString("fing", n_fing);
   
-  unsigned long p_sec = server.arg("poll").toInt();
+  long p_sec = server.arg("poll").toInt();
   if(p_sec < 1) p_sec = 1;
-  preferences.putULong("poll", p_sec * 1000);
-  unsigned long rchk_sec = server.arg("rchk").toInt(); if (rchk_sec < 1) rchk_sec = 1;
-  preferences.putULong("rchk", rchk_sec * 1000);
+  preferences.putULong("poll", (unsigned long)p_sec * 1000);
+  long rchk_sec = server.arg("rchk").toInt(); if (rchk_sec < 1) rchk_sec = 1;
+  preferences.putULong("rchk", (unsigned long)rchk_sec * 1000);
   int thr = server.arg("thr").toInt(); if (thr < 1) thr = 1;
   preferences.putInt("thr", thr);
   eth_disabled = (server.arg("ethdis").toInt() == 1);
@@ -832,9 +843,9 @@ void handleSave() {
     preferences.putInt((String("bs") + i).c_str(), bh_s[i]);
     preferences.putInt((String("be") + i).c_str(), bh_e[i]);
   }
-  unsigned long init_sec = server.arg("init").toInt(); if (init_sec < 1) init_sec = 1; preferences.putULong("init", init_sec * 1000);
-  unsigned long rint_min = server.arg("rint").toInt(); if (rint_min < 1) rint_min = 1; preferences.putULong("rint", rint_min * 60 * 1000);
-  unsigned long rdur_sec = server.arg("rdur").toInt(); if (rdur_sec < 1) rdur_sec = 1; preferences.putULong("rdur", rdur_sec * 1000);
+  long init_sec = server.arg("init").toInt(); if (init_sec < 1) init_sec = 1; preferences.putULong("init", (unsigned long)init_sec * 1000);
+  long rint_min = server.arg("rint").toInt(); if (rint_min < 1) rint_min = 1; preferences.putULong("rint", (unsigned long)rint_min * 60 * 1000);
+  long rdur_sec = server.arg("rdur").toInt(); if (rdur_sec < 1) rdur_sec = 1; preferences.putULong("rdur", (unsigned long)rdur_sec * 1000);
 
   system_lang = server.arg("lang");
   setLanguage();
@@ -852,14 +863,14 @@ void handleToggle() {
       server.sendHeader("Location", "/"); server.send(303);
       return;
   }
-  manual_override_active = true;
-  last_manual_action_time = millis();
   int pin = -1;
   if (r == 1) pin = RELAY_1_PIN;
   else if (r == 2) pin = RELAY_2_PIN;
   else if (r == 3) pin = RELAY_3_PIN;
   else if (r == 4) pin = RELAY_4_PIN;
   if (pin != -1) {
+    manual_override_active = true;
+    last_manual_action_time = millis();
     int state = digitalRead(pin);
     digitalWrite(pin, !state);
   }
