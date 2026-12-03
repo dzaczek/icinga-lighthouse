@@ -170,6 +170,8 @@ public:
     int reconnects = 0;
     int status() { return st; }
     int softAPgetStationNum() { return stations; }
+    std::string hostname;
+    bool setHostname(const char* h) { hostname = h; return true; }
     void disconnect(bool w) {}
     void disconnect() { disconnect(true); }
     void mode(int m) {}

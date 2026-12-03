@@ -36,6 +36,7 @@
   #include "soc/rtc_cntl_reg.h"
   #include <esp_task_wdt.h>
   #include <esp_timer.h>
+  #include <ESPmDNS.h>
   
   // Configuration for Real ESP32
   // ... (Wokwi or Physical)
@@ -61,6 +62,7 @@
 #define RELAY_OFF LOW   
 
 #define FW_VERSION "5.4.0"
+#define DEVICE_HOSTNAME "lighthouse"   // DHCP hostname + mDNS name (lighthouse.local)
 
 Preferences preferences;
 WebServer server(80);
@@ -323,6 +325,14 @@ void loop() {
   // the recovery config AP again for the rest of the uptime.
   bool wifi_up_now = (wifi_ssid != "") && (WiFi.status() == WL_CONNECTED);
   bool ap_mode = (!eth_active && !wifi_up_now);
+#ifndef LINUX_SIM
+  // Announce http://lighthouse.local once WiFi is up (also when it comes up late).
+  static bool mdns_on = false;
+  if (wifi_up_now && !mdns_on && MDNS.begin(DEVICE_HOSTNAME)) {
+    MDNS.addService("http", "tcp", 80);
+    mdns_on = true;
+  }
+#endif
   static unsigned long link_up_since = 0;
   if (ap_mode) link_up_since = 0;
   else if (link_up_since == 0) link_up_since = current_millis | 1;
@@ -749,6 +759,7 @@ void setupWiFi() {
   
   WiFi.disconnect(true);
   delay(100);
+  WiFi.setHostname(DEVICE_HOSTNAME);   // must be set before WiFi.mode() on core 2.x
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   WiFi.setTxPower(WIFI_POWER_11dBm); 

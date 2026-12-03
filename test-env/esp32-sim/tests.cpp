@@ -228,7 +228,16 @@ static void test_ap_reconnect() {
   WiFi.st = WL_CONNECTED; config_ap_active = false; wifi_ssid = "";
 }
 
+static void test_hostname() {
+  // The device announces itself as "lighthouse" (router list, lighthouse.local).
+  wifi_ssid = "home"; WiFi.hostname = "";
+  setupWiFi();
+  CHECK(WiFi.hostname == "lighthouse");
+  wifi_ssid = "";
+}
+
 int main() {
+  test_hostname();
   test_clean_poll();
   test_save_guard();
   test_ap_reconnect();
