@@ -73,7 +73,30 @@ static void test_icinga_modes() {
   preferences.store.clear();
 }
 
+static void test_json_api() {
+  wifi_ssid = "a\"b<c\\"; last_icinga_object_name = "Service: h!\"x\"";
+  { DynamicJsonDocument d(4096); CHECK(!deserializeJson(d, statusJson()));   // status_json_escapes
+    CHECK(String((const char*)d["version"]) == "5.4.0");
+    CHECK(String((const char*)d["object"]) == "Service: h!\"x\""); }
+  { DynamicJsonDocument d(8192); String c = configJson(); CHECK(!deserializeJson(d, c));
+    CHECK(String((const char*)d["ssid"]) == "a\"b<c\\");
+    CHECK((int)d["tz_list"].size() == TZ_COUNT);
+    CHECK((int)d["blocks"].size() == BH_BLOCKS);
+    wifi_pass = "SECRETwifi"; icinga_pass = "SECRETicinga"; web_pass = "SECRETweb";
+    c = configJson(); CHECK(c.find("SECRET") == std::string::npos); }
+  is_alarm_active = false; alarm_confirm_count = 1; icinga_reachable = true; manual_override_active = false;
+  { DynamicJsonDocument d(4096); deserializeJson(d, statusJson());
+    CHECK(String((const char*)d["state"]) == "confirming"); }
+  is_alarm_active = true; bh_enabled = false;
+  { DynamicJsonDocument d(4096); deserializeJson(d, statusJson()); CHECK(String((const char*)d["state"]) == "alarm"); }
+  icinga_reachable = false;
+  { DynamicJsonDocument d(4096); deserializeJson(d, statusJson()); CHECK(String((const char*)d["state"]) == "unreachable"); }
+  is_alarm_active = false; alarm_confirm_count = 0; icinga_reachable = false;
+  wifi_ssid = ""; wifi_pass = ""; last_icinga_object_name = "None";
+}
+
 int main() {
+  test_json_api();
   test_time();
   test_icinga_modes();
   if (g_fail) { printf("%d/%d CHECKS FAILED\n", g_fail, g_checks); return 1; }

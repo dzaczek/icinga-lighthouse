@@ -58,6 +58,8 @@
 #define RELAY_ON  HIGH  
 #define RELAY_OFF LOW   
 
+#define FW_VERSION "5.4.0"
+
 Preferences preferences;
 WebServer server(80);
 
@@ -230,6 +232,8 @@ String localIPStr();
 void handleRoot();
 void handleSave();
 void handleToggle();
+void handleApiStatus();
+void handleApiConfig();
 void checkIcinga();
 bool requireAuth();
 bool queryIcingaEndpoint(String url, String typeName);
@@ -254,7 +258,7 @@ void setup() {
 
   Serial.begin(115200);
   delay(1000);
-  Serial.println("\n--- icinga-lighthouse v5.3.0 (Icinga DB Web + Ethernet + Schedule blocks) Booting... ---");
+  Serial.println("\n--- icinga-lighthouse v" FW_VERSION " (Icinga DB Web + Ethernet + Schedule blocks) Booting... ---");
 
   pinMode(RELAY_1_PIN, OUTPUT);
   pinMode(RELAY_2_PIN, OUTPUT);
@@ -291,6 +295,9 @@ void setup() {
   server.on("/", handleRoot);
   server.on("/save", HTTP_POST, handleSave);
   server.on("/toggle", handleToggle);
+  server.on("/toggle", HTTP_POST, handleToggle);
+  server.on("/api/status", handleApiStatus);
+  server.on("/api/config", handleApiConfig);
   server.begin();
   last_successful_data_time = millis(); 
 }
@@ -1007,7 +1014,7 @@ void handleSave() {
   system_lang = server.arg("lang");
   setLanguage();
 
-  server.send(200, "text/html", "<h1>" + txt.msg_saved + "</h1>");
+  server.send(200, "application/json", "{\"ok\":true}");
   delay(1000);
   ESP.restart();
 }
@@ -1017,8 +1024,6 @@ void handleToggle() {
   int r = server.arg("r").toInt();
   if (r == 0) {
       manual_override_active = false;
-      server.sendHeader("Location", "/"); server.send(303);
-      return;
   }
   int pin = -1;
   if (r == 1) pin = RELAY_1_PIN;
@@ -1031,7 +1036,9 @@ void handleToggle() {
     int state = digitalRead(pin);
     digitalWrite(pin, !state);
   }
-  server.sendHeader("Location", "/"); server.send(303);
+  server.send(200, "application/json",
+              String("{\"ok\":true,\"relay1\":") + String(digitalRead(RELAY_1_PIN) == RELAY_ON ? 1 : 0) +
+              ",\"manual\":" + String(manual_override_active ? "true" : "false") + "}");
 }
 
 void ensureWiFiConnection() {
@@ -1058,6 +1065,98 @@ String esc(String v) {
     else                o += c;
   }
   return o;
+}
+
+// --- JSON API for the panel ---------------------------------------------------
+// Free text is not HTML-escaped here: the page inserts it with textContent.
+
+String statusJson() {
+  DynamicJsonDocument doc(1536);
+  doc["version"] = FW_VERSION;
+  const char* state;
+  if (manual_override_active) state = "manual";
+  else if (!icinga_reachable) state = "unreachable";
+  else if (is_alarm_active && !alertsAllowedNow()) state = "alarm_muted";
+  else if (is_alarm_active) state = "alarm";
+  else if (alarm_confirm_count > 0) state = "confirming";
+  else state = "ok";
+  doc["state"] = state;
+  doc["object"] = last_icinga_object_name;
+  doc["confirm"] = alarm_confirm_count;
+  doc["threshold"] = confirm_threshold;
+  bool wifi_up = (WiFi.status() == WL_CONNECTED);
+#ifdef LINUX_SIM
+  doc["link"] = "wifi";
+  doc["eth_present"] = false;
+  doc["eth_link"] = false;
+#else
+  doc["link"] = eth_active ? "ethernet" : (wifi_up ? "wifi" : "ap");
+  doc["eth_present"] = eth_present;
+  doc["eth_link"] = eth_active;
+#endif
+  doc["ip"] = localIPStr();
+  doc["info"] = last_connection_status;
+  doc["next_check"] = last_next_check;
+  doc["time"] = localTimeStr();
+  doc["tz"] = tz_name;
+  doc["schedule"] = bh_enabled ? "scheduled" : "24/7";
+  doc["uptime"] = getUptimeStr();
+  doc["rssi"] = wifi_up ? WiFi.RSSI() : 0;
+  doc["heap"] = (unsigned long)ESP.getFreeHeap();
+  doc["relay1"] = digitalRead(RELAY_1_PIN) == RELAY_ON;
+  doc["manual"] = manual_override_active;
+  doc["custom_error"] = custom_error;
+  String out;
+  serializeJson(doc, out);
+  return out;
+}
+
+// Current settings for the form. Never includes password values.
+String configJson() {
+  DynamicJsonDocument doc(6144);
+  doc["ssid"] = wifi_ssid;
+  doc["has_wpass"] = wifi_pass.length() > 0;
+  doc["imode"] = icinga_mode;
+  doc["ibase"] = icinga_base;
+  doc["iurl_s"] = preferences.getString("iurl_s", icinga_mode == 1 ? icinga_url_svc : String(""));
+  doc["iurl_h"] = preferences.getString("iurl_h", icinga_mode == 1 ? icinga_url_host : String(""));
+  doc["iurl_c"] = icinga_url_custom;
+  doc["iauth"] = icinga_auth;
+  doc["iuser"] = icinga_user;
+  doc["has_ipass"] = icinga_pass.length() > 0;
+  doc["wu"] = web_user;
+  doc["has_webpass"] = web_pass.length() > 0;
+  doc["fing"] = tls_fingerprint;
+  doc["lang"] = system_lang;
+  doc["poll"] = poll_interval_ms / 1000;
+  doc["rchk"] = recheck_interval_ms / 1000;
+  doc["thr"] = confirm_threshold;
+  doc["init"] = init_alarm_duration_ms / 1000;
+  doc["rint"] = reminder_interval_ms / 60000;
+  doc["rdur"] = reminder_duration_ms / 1000;
+  doc["ethdis"] = eth_disabled;
+  doc["bh_en"] = bh_enabled;
+  JsonArray blocks = doc.createNestedArray("blocks");
+  for (int i = 0; i < BH_BLOCKS; i++) {
+    JsonObject b = blocks.createNestedObject();
+    b["days"] = bh_days[i]; b["s"] = bh_s[i]; b["e"] = bh_e[i];
+  }
+  doc["tzn"] = tz_name;
+  JsonArray tzl = doc.createNestedArray("tz_list");
+  for (int i = 0; i < TZ_COUNT; i++) tzl.add(TZ_TABLE[i].name);
+  String out;
+  serializeJson(doc, out);
+  return out;
+}
+
+void handleApiStatus() {
+  if (!requireAuth()) return;
+  server.send(200, "application/json", statusJson());
+}
+
+void handleApiConfig() {
+  if (!requireAuth()) return;
+  server.send(200, "application/json", configJson());
 }
 
 // IMPROVED: Uses Chunked Transfer to avoid Heap Fragmentation

@@ -120,6 +120,7 @@ public:
             exit(0);
         }).detach();
     }
+    unsigned long getFreeHeap() { return 200000; }
 };
 static ESPMock ESP;
 
@@ -177,6 +178,7 @@ public:
     void reconnect() {}
     void softAP(const char* ssid, const char* pass) {}
     String localIP() { return "127.0.0.1"; }
+    int RSSI() { return -50; }
 };
 static WiFiMock WiFi;
 
