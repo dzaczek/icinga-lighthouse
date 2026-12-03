@@ -11,10 +11,12 @@ icinga-lighthouse turns a LilyGO T-Relay board into a physical alarm system for 
 
 ## 🌟 Key Features
 
-  * **Dual Monitoring:** Checks the Icinga DB Web API for *Critical Services* AND *Down Hosts*.
+  * **Dual Monitoring:** Checks the Icinga DB Web API for *Critical Services* AND *Down Hosts* — plus an optional **custom** Icinga DB Web query.
+  * **Simple setup:** enter just the Icinga Web server address; the problem URLs are built for you. *More options* lets you set each URL yourself.
+  * **Kiosk / anonymous Icinga:** untick *Requires login* to query Icinga Web without credentials.
   * **Noise-free by design:** Server-side filters (`is_acknowledged=n`, `in_downtime=n`, `is_flapping=n`) mean acknowledged / muted / flapping problems are ignored.
   * **Confirmation threshold:** A problem must be seen *N* polls in a row (default **3**, configurable) before the siren fires — debounces transient/false positives. While confirming, the device polls at a faster "recheck" cadence instead of waiting a full interval.
-  * **Business-hours schedule:** Optionally mute the siren outside a schedule of up to 4 day+hour blocks (e.g. Mon–Fri 06–18 *and* Sat 08–14). Alerts are still shown; only the relay is silenced. Clock from Icinga's HTTP `Date` header (no NTP).
+  * **Business-hours schedule:** Optionally mute the siren outside a schedule of up to 4 day+hour blocks (e.g. Mon–Fri 06–18 *and* Sat 08–14). Alerts are still shown; only the relay is silenced. Clock from Icinga's HTTP `Date` header (no NTP); pick your **time zone** from a list — daylight saving time is handled automatically.
   * **Smart Alarm Logic:**
     1.  **Initial Alarm:** Continuous siren for a set time (e.g., 30s).
     2.  **Cooldown:** Silence to preserve sanity.
@@ -25,8 +27,9 @@ icinga-lighthouse turns a LilyGO T-Relay board into a physical alarm system for 
       * **Heap JSON:** Uses dynamic memory allocation to prevent stack overflows.
       * **Self-healing network fallback:** if every link goes down (Ethernet unplugged and/or WiFi drops), the device raises its own config AP (`icinga-lighthouse-cfg`) so it stays reachable for reconfiguration — this is re-checked live, so it still triggers even after a WiFi hot-standby connection has previously succeeded, and WiFi keeps retrying in the background in the meantime.
   * **Ethernet (W5500) with WiFi fallback:** Auto-detects the LilyGo T-Relay W5500 shield (H671); if present it is used automatically, otherwise the device falls back to WiFi. Selectable in the panel (Auto / Disabled).
-  * **Web Configuration Panel:** Fully configurable via a responsive Web UI (WiFi, Ethernet, URLs, Timings, Language).
-  * **Multi-language:** Dictionary-based support for **English** and **Polish**.
+  * **Web Configuration Panel:** a modern dark, mobile-first panel (Dashboard / Settings / System) with a live-updating status; works offline in AP mode. Everything is configurable there (WiFi, Ethernet, Icinga, timings, schedule, time zone, language).
+  * **Multi-language:** **English** and **Polish**, switchable in the panel.
+  * **Long-uptime hardening:** hardware task watchdog, bounded TLS handshake, a failed poll never clears an active alarm, WiFi keeps reconnecting after a slow router boot, and the setup AP closes itself once the network is back.
   * **Manual Test Mode:** Physical buttons in Web UI to toggle relays manually (pauses automation for 60s).
 
 -----
@@ -148,7 +151,13 @@ The onboard LED (GPIO 25) indicates the current health of the monitor:
 
 ### API Setup
 
-The device talks to **Icinga Web 2 / Icinga DB Web** (default port 8080), using HTTP Basic auth with an Icinga Web login. `http://` and `https://` are both supported (https uses an insecure/no-verify TLS connection). `limit=1` keeps the response tiny — the device only needs to know whether *any* unhandled problem exists.
+The device talks to **Icinga Web 2 / Icinga DB Web** (default port 8080). In the panel's **Icinga** card:
+
+  * **Simple:** enter the server address only, e.g. `http://192.168.1.100:8080` (a path prefix such as `/icingaweb2` is fine). The Services and Hosts URLs below are derived from it.
+  * **More options:** set the **Services URL**, **Hosts URL** and an optional **Custom URL** yourself. The custom URL must be an Icinga DB Web list endpoint returning JSON (e.g. `/icingadb/services?servicegroup.name=db&service.state.soft_state=2&service.state.is_acknowledged=n&limit=1`); any result counts as a problem. If the custom query fails it is shown as a warning only and does not mark Icinga as unreachable.
+  * **Requires login:** when ticked, HTTP Basic auth with an Icinga Web login is sent; untick it for kiosk / anonymous Icinga Web access.
+
+Details: `http://` and `https://` are both supported (https uses an insecure/no-verify TLS connection). `limit=1` keeps the response tiny — the device only needs to know whether *any* unhandled problem exists.
 
   * **Services URL:** unhandled CRITICAL services.
       * *Example:* `http://192.168.1.100:8080/icingadb/services?service.state.soft_state=2&service.state.is_acknowledged=n&service.state.in_downtime=n&service.state.is_flapping=n&limit=1`
@@ -177,7 +186,9 @@ with no days ticked is off; with the whole schedule off the siren runs 24/7.
 
 Alerts are still *detected and shown* in the UI outside the schedule; only the relay is
 kept silent. The device clock comes from the **HTTP `Date` header** of Icinga's replies
-(works over WiFi and Ethernet alike — no NTP); set the **UTC offset** for your local time.
+(works over WiFi and Ethernet alike — no NTP). Choose your **time zone** (e.g. *Europe/Warsaw*);
+summer/winter time is applied automatically. Fixed `UTC±N` zones are also available, and a
+v5.3 UTC offset is migrated to the matching one on upgrade.
 
 -----
 
@@ -258,8 +269,9 @@ esptool.py --port /dev/tty.usbserial-XXXX --baud 115200 write_flash 0x10000 firm
 
 1. Connect to the AP `icinga-lighthouse-cfg` (or reach the device IP if it already has
    Ethernet/WiFi) and open the web panel (default login `admin` / `admin`).
-2. Set WiFi (or just plug in the W5500 shield for auto Ethernet), the Icinga DB Web URLs
-   + login, timings, confirm threshold, and business hours. Save → the device reboots.
+2. In **Settings** set WiFi (or just plug in the W5500 shield for auto Ethernet), the Icinga
+   server address (tick *Requires login* + user/password if needed), timings, confirm
+   threshold, business hours and time zone. Save → the device reboots.
 
 ### Try it without hardware (Docker/Podman test-env)
 
