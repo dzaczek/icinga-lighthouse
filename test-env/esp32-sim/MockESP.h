@@ -165,7 +165,11 @@ inline int digitalRead(int pin) { return pinStates[pin]; }
 // Mock WiFi
 class WiFiMock {
 public:
-    int status() { return WL_CONNECTED; }
+    int st = WL_CONNECTED;      // tests may change these
+    int stations = 0;
+    int reconnects = 0;
+    int status() { return st; }
+    int softAPgetStationNum() { return stations; }
     void disconnect(bool w) {}
     void disconnect() { disconnect(true); }
     void mode(int m) {}
@@ -176,7 +180,7 @@ public:
         delay(500);
         std::cout << "[WiFi] Connected!" << std::endl;
     }
-    void reconnect() {}
+    void reconnect() { reconnects++; }
     void softAP(const char* ssid, const char* pass) {}
     void softAPdisconnect(bool w) {}
     String localIP() { return "127.0.0.1"; }
@@ -284,8 +288,18 @@ public:
         resp_body_ += std::string(content);
     }
 
+    // Unit tests: form args without a live HTTP request.
+    std::map<std::string, std::string> test_args;
+    bool hasArg(const char* name) {
+        if (!name) return false;
+        if (!current_req_) return test_args.count(name) > 0;
+        return current_req_->has_param(name);
+    }
+    void send_P(int code, const char* type, const char* content) { send(code, type, String(content)); }
+
     String arg(const char* name) {
-        if (!current_req_ || !name) return "";
+        if (!name) return "";
+        if (!current_req_) { auto it = test_args.find(name); return it != test_args.end() ? String(it->second) : String(""); }
         if (current_req_->has_param(name)) {
             return current_req_->get_param_value(name);
         }

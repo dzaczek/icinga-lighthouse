@@ -138,7 +138,6 @@ bool icinga_reachable = false;
 bool query_failed = false;         // last queryIcingaEndpoint() hit a transport/HTTP/JSON error
 bool is_alarm_active = false;
 bool is_network_error = false;
-bool wifi_connected_mode = false;
 int alarm_confirm_count = 0;       // consecutive polls that saw a problem
 String last_next_check = "";       // next_check hint from Icinga (for the UI)
 bool eth_present = false;          // W5500 chip detected on SPI at boot
@@ -398,40 +397,65 @@ void applyPollResult(bool problem, bool error) {
 }
 
 void checkIcinga() {
-#ifndef LINUX_SIM
-  esp_task_wdt_reset();
-#endif
-  bool any_error = false;
-  bool service_alarm = queryIcingaEndpoint(icinga_url_svc, "Service");
-  any_error |= query_failed;
+  bool has_svc  = icinga_url_svc.length() > 5;
+  bool has_host = icinga_url_host.length() > 5;
+  bool has_custom = (icinga_mode == 1 && icinga_url_custom.length() > 5);
+  // With no services/hosts URL, the custom query is the (required) source.
+  bool custom_required = has_custom && !has_svc && !has_host;
 
-  bool host_alarm = false;
-  if (!service_alarm && icinga_url_host.length() > 5) {
+  bool any_error = false, queried = false;
+  bool service_alarm = false, host_alarm = false, custom_alarm = false;
+
+  if (has_svc) {
 #ifndef LINUX_SIM
-      esp_task_wdt_reset();
+    esp_task_wdt_reset();
 #endif
-      host_alarm = queryIcingaEndpoint(icinga_url_host, "Host");
-      any_error |= query_failed;
+    service_alarm = queryIcingaEndpoint(icinga_url_svc, "Service");
+    any_error |= query_failed; queried = true;
   }
-
-  bool custom_alarm = false;
-  if (!service_alarm && !host_alarm && icinga_mode == 1 && icinga_url_custom.length() > 5) {
+  if (!service_alarm && has_host) {
 #ifndef LINUX_SIM
-      esp_task_wdt_reset();
+    esp_task_wdt_reset();
 #endif
-      custom_alarm = queryCustomEndpoint(icinga_url_custom);
+    host_alarm = queryIcingaEndpoint(icinga_url_host, "Host");
+    any_error |= query_failed; queried = true;
+  }
+  if (custom_required) {
+#ifndef LINUX_SIM
+    esp_task_wdt_reset();
+#endif
+    custom_alarm = queryIcingaEndpoint(icinga_url_custom, "Custom");
+    any_error |= query_failed; queried = true;
+    custom_error = "";
+  } else if (has_custom && !service_alarm && !host_alarm) {
+#ifndef LINUX_SIM
+    esp_task_wdt_reset();
+#endif
+    custom_alarm = queryCustomEndpoint(icinga_url_custom);   // optional: warning only
   } else {
-      custom_error = "";
+    custom_error = "";
   }
+
+  if (!queried) { any_error = true; last_connection_status = "No Icinga URL"; }
 
   bool problem = service_alarm || host_alarm || custom_alarm;
 
   // The siren only arms once the problem has been confirmed N polls in a row.
   applyPollResult(problem, any_error);
 
+  // Reachability and data freshness come only from this poll's overall outcome
+  // (not from whichever query ran last): data is fresh when every required query
+  // succeeded, or when a problem was actually read. Otherwise the data watchdog
+  // in loop() eventually flags "Data Timeout".
+  icinga_reachable = !any_error || problem;
+  if (!any_error || problem) {
+    last_successful_data_time = millis();
+    is_network_error = false;
+  }
+
   Serial.println("[checkIcinga] problem=" + String(problem ? 1 : 0) +
                  " confirm=" + String(alarm_confirm_count) + "/" + String(confirm_threshold) +
-                 " alarm=" + String(is_alarm_active ? 1 : 0));
+                 " alarm=" + String(is_alarm_active ? 1 : 0) + (any_error ? " error" : ""));
 }
 
 // --- Time & business hours (time is taken from the HTTP "Date" header) -----
@@ -547,14 +571,17 @@ bool applyProblemJson(Stream& stream, String typeName) {
 
   // Filter keeps only a handful of short fields per element, so even if the URL
   // limit were removed and many problems came back, this stays bounded; with the
-  // default limit=1 it is tiny. A NoMemory error is treated as "no problem".
+  // default limit=1 it is tiny. A NoMemory error counts as a failed query.
   DynamicJsonDocument doc(4096);
   DeserializationError error =
       deserializeJson(doc, stream, DeserializationOption::Filter(filter));
   if (error) { query_failed = true; last_connection_status = "JSON err (" + typeName + ")"; return false; }
 
+  // With a filter, ArduinoJson skips non-JSON input (e.g. an HTML login page)
+  // and reports Ok + null: anything that is not an array is a failed query.
+  if (!doc.is<JsonArray>()) { query_failed = true; last_connection_status = "Not JSON (" + typeName + ")"; return false; }
   JsonArray arr = doc.as<JsonArray>();
-  if (arr.isNull() || arr.size() == 0) return false;
+  if (arr.size() == 0) return false;
 
   JsonObject o = arr[0];
   const char* dn = o["display_name"] | o["name"] | "Unknown";
@@ -617,8 +644,7 @@ bool queryViaEthernet(String url, String typeName) {
     last_connection_status = "ETH HTTP " + String(code);
     icinga_reachable = false; query_failed = true; client.stop(); return false;
   }
-  icinga_reachable = true; last_successful_data_time = millis();
-  is_network_error = false; last_connection_status = "OK (200/eth)";
+  icinga_reachable = true; last_connection_status = "OK (200/eth)";
   bool res = applyProblemJson(client, typeName);
   client.stop();
   return res;
@@ -666,8 +692,6 @@ bool queryIcingaEndpoint(String url, String typeName) {
   bool result = false;
   if (httpCode == HTTP_CODE_OK) {
     icinga_reachable = true;
-    last_successful_data_time = millis();
-    is_network_error = false;
     last_connection_status = "OK (200)";
     captureHttpDate(http.header("Date"));   // keep device clock fresh
     Stream& stream = http.getStream();
@@ -684,13 +708,10 @@ bool queryIcingaEndpoint(String url, String typeName) {
 // never changes reachability / connection status, which come from svc + host.
 bool queryCustomEndpoint(String url) {
   String st = last_connection_status;
-  bool reach = icinga_reachable, neterr = is_network_error;
-  unsigned long lsd = last_successful_data_time;
+  bool reach = icinga_reachable;
   bool problem = queryIcingaEndpoint(url, "Custom");
-  bool ok = icinga_reachable && !last_connection_status.startsWith("JSON err");
-  custom_error = ok ? "" : last_connection_status;
+  custom_error = query_failed ? last_connection_status : "";
   last_connection_status = st; icinga_reachable = reach;
-  is_network_error = neterr; last_successful_data_time = lsd;
   return problem;
 }
 
@@ -722,7 +743,6 @@ void applyIcingaMode() {
 void setupWiFi() {
   if (wifi_ssid == "") {
     WiFi.softAP("icinga-lighthouse-cfg", "admin123");
-    wifi_connected_mode = false;
     config_ap_active = true;
     return;
   }
@@ -741,7 +761,6 @@ void setupWiFi() {
   }
 
   if (WiFi.status() == WL_CONNECTED) {
-    wifi_connected_mode = true;
     config_ap_active = false;
     last_connection_status = "WiFi Connected";
   } else {
@@ -749,7 +768,6 @@ void setupWiFi() {
     // router is back (e.g. after a power cut the router boots slower than us).
     WiFi.mode(WIFI_AP_STA);
     WiFi.softAP("icinga-lighthouse-cfg", "admin123");
-    wifi_connected_mode = false;
     config_ap_active = true;
     last_connection_status = "WiFi Fail";
   }
@@ -927,8 +945,34 @@ bool requireAuth() {
 }
 
 // IMPROVED: Saves Web Credentials and TLS Fingerprint
+bool saveSettingsFromArgs();
+
 void handleSave() {
   if (!requireAuth()) return;
+  if (!saveSettingsFromArgs()) {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"incomplete form\"}");
+    return;
+  }
+  server.send(200, "application/json", "{\"ok\":true}");
+  delay(1000);
+  ESP.restart();
+}
+
+// Writes the posted settings to NVS. Returns false (nothing written) when the
+// post is not a complete panel form.
+// A numeric form field that is missing or blank keeps the stored value.
+bool numArg(const char* name, long& out) {
+  String v = server.arg(name); v.trim();
+  if (v.length() == 0) return false;
+  out = v.toInt();
+  return true;
+}
+
+bool saveSettingsFromArgs() {
+  // Every panel form posts imode (a radio, always checked) and poll; without
+  // them this is not a complete form (e.g. the config never loaded) -> refuse,
+  // instead of wiping WiFi, Icinga, timings and the schedule.
+  if (!server.hasArg("imode") || !server.hasArg("poll")) return false;
 
   String new_ssid = server.arg("ssid");
   String new_pass = server.arg("wpass");
@@ -966,13 +1010,10 @@ void handleSave() {
   n_fing.trim();
   preferences.putString("fing", n_fing);
   
-  long p_sec = server.arg("poll").toInt();
-  p_sec = constrain(p_sec, 1L, 3600L);
-  preferences.putULong("poll", (unsigned long)p_sec * 1000);
-  long rchk_sec = constrain((long)server.arg("rchk").toInt(), 1L, 3600L);
-  preferences.putULong("rchk", (unsigned long)rchk_sec * 1000);
-  int thr = constrain((int)server.arg("thr").toInt(), 1, 20);
-  preferences.putInt("thr", thr);
+  long n;
+  if (numArg("poll", n)) preferences.putULong("poll", (unsigned long)constrain(n, 1L, 3600L) * 1000);
+  if (numArg("rchk", n)) preferences.putULong("rchk", (unsigned long)constrain(n, 1L, 3600L) * 1000);
+  if (numArg("thr", n))  preferences.putInt("thr", (int)constrain(n, 1L, 20L));
   eth_disabled = (server.arg("ethdis").toInt() == 1);
   preferences.putInt("ethdis", eth_disabled ? 1 : 0);
   bh_enabled = (server.arg("bh_en").toInt() == 1);
@@ -990,14 +1031,12 @@ void handleSave() {
     preferences.putInt((String("bs") + i).c_str(), bh_s[i]);
     preferences.putInt((String("be") + i).c_str(), bh_e[i]);
   }
-  long init_sec = constrain((long)server.arg("init").toInt(), 1L, 3600L); preferences.putULong("init", (unsigned long)init_sec * 1000);
-  long rint_min = constrain((long)server.arg("rint").toInt(), 1L, 1440L); preferences.putULong("rint", (unsigned long)rint_min * 60 * 1000);
-  long rdur_sec = constrain((long)server.arg("rdur").toInt(), 1L, 3600L); preferences.putULong("rdur", (unsigned long)rdur_sec * 1000);
+  if (numArg("init", n)) preferences.putULong("init", (unsigned long)constrain(n, 1L, 3600L) * 1000);
+  if (numArg("rint", n)) preferences.putULong("rint", (unsigned long)constrain(n, 1L, 1440L) * 60 * 1000);
+  if (numArg("rdur", n)) preferences.putULong("rdur", (unsigned long)constrain(n, 1L, 3600L) * 1000);
 
 
-  server.send(200, "application/json", "{\"ok\":true}");
-  delay(1000);
-  ESP.restart();
+  return true;
 }
 
 void handleToggle() {
@@ -1026,6 +1065,9 @@ void handleToggle() {
 // disconnect() would abort an attempt that is still in progress).
 void ensureWiFiConnection() {
   if (wifi_ssid == "") return;
+  // A reconnect scans all channels, which drops phones off the config AP;
+  // don't do it while someone is connected to the AP (likely fixing the SSID).
+  if (config_ap_active && WiFi.softAPgetStationNum() > 0) return;
   if (millis() - last_wifi_check_time > 30000) {
     last_wifi_check_time = millis();
     if (WiFi.status() != WL_CONNECTED) WiFi.reconnect();
@@ -1235,6 +1277,7 @@ a{color:var(--accent)}
 </section>
 
 <form id="f" autocomplete="off">
+<div class="card hide" id="cfgerr" style="border-color:var(--warn);margin-bottom:1rem"></div>
 <section class="tab" id="tab-set">
 <div class="grid">
 <div class="card">
@@ -1323,15 +1366,15 @@ a{color:var(--accent)}
 
 <script>
 const T={en:{t_dash:"Dashboard",t_set:"Settings",t_sys:"System",c_status:"Status",c_link:"Connection",c_time:"Device time",c_test:"Siren test",b_toggle:"Toggle siren",b_end:"End test",h_test:"Pauses automation for 60 s.",c_icinga:"Icinga",m_simple:"Simple",m_adv:"More options",l_base:"Server address",h_base:"Icinga Web address. Critical services and down hosts are checked automatically.",l_svc:"Services URL (critical)",l_host:"Hosts URL (down)",l_cust:"Custom URL (optional)",h_cust:"Icinga DB Web list (JSON). Any result triggers the siren. An error here is only a warning.",l_auth:"Requires login",h_auth:"Untick for kiosk / anonymous access to Icinga Web.",l_user:"User",l_pass:"Password",c_wifi:"WiFi",l_eth:"Ethernet (W5500)",o_eauto:"Auto (use if detected)",o_eoff:"Disabled (force WiFi)",c_timing:"Alarm timing",l_poll:"Poll (s)",l_rchk:"Recheck (s)",l_thr:"Confirm threshold (polls in a row)",l_init:"Alarm (s)",l_rdur:"Reminder (s)",l_rint:"Reminder every (min)",c_sched:"Business hours",l_tz:"Time zone",l_bh:"Siren only within schedule",h_bh:"Alerts are always shown; outside these hours only the siren is silent.",c_dev:"Device",d_ver:"Firmware",d_up:"Uptime",d_heap:"Free heap",c_admin:"Panel login",h_admin:"To change the login, fill in both fields.",l_fing:"TLS fingerprint (SHA1, reserved)",c_lang:"Language",b_save:"Save & restart",
-s_ok:"System OK",s_confirming:"Confirming",s_alarm:"CRITICAL ALARM",s_alarm_muted:"Alarm (siren muted)",s_unreachable:"Icinga unreachable",s_manual:"Manual test",k_ethernet:"Ethernet",k_wifi:"WiFi",k_ap:"Setup AP",unch:"(unchanged)",blk:"Block",from:"From",to:"To",days:["Mon","Tue","Wed","Thu","Fri","Sat","Sun"],relon:"Siren relay: ON",reloff:"Siren relay: off",nck:"Next Icinga check: ",sched:"Siren: ",s247:"24/7",sschd:"scheduled",cerr:"Custom URL error: ",saving:"Saving…",restarting:"Restarting… waiting for the device",expired:"Session expired — reload the page",shield:"shield",noshield:"no shield",up:"link up",down:"link down",err:"Error: "},
+s_ok:"System OK",s_confirming:"Confirming",s_alarm:"CRITICAL ALARM",s_alarm_muted:"Alarm (siren muted)",s_unreachable:"Icinga unreachable",s_manual:"Manual test",k_ethernet:"Ethernet",k_wifi:"WiFi",k_ap:"Setup AP",unch:"(unchanged)",blk:"Block",from:"From",to:"To",days:["Mon","Tue","Wed","Thu","Fri","Sat","Sun"],relon:"Siren relay: ON",reloff:"Siren relay: off",nck:"Next Icinga check: ",sched:"Siren: ",s247:"24/7",sschd:"scheduled",cerr:"Custom URL error: ",saving:"Saving…",restarting:"Restarting… waiting for the device",expired:"Session expired — reload the page",shield:"shield",noshield:"no shield",up:"link up",down:"link down",err:"Error: ",s_nocontact:"No contact with device",cfgfail:"Could not load settings — retrying…"},
 pl:{t_dash:"Pulpit",t_set:"Ustawienia",t_sys:"System",c_status:"Stan",c_link:"Połączenie",c_time:"Czas urządzenia",c_test:"Test syreny",b_toggle:"Przełącz syrenę",b_end:"Zakończ test",h_test:"Wstrzymuje automatykę na 60 s.",c_icinga:"Icinga",m_simple:"Prosty",m_adv:"Więcej opcji",l_base:"Adres serwera",h_base:"Adres Icinga Web. Krytyczne usługi i niedostępne hosty są sprawdzane automatycznie.",l_svc:"URL usług (critical)",l_host:"URL hostów (down)",l_cust:"Własny URL (opcjonalny)",h_cust:"Lista z Icinga DB Web (JSON). Każdy wynik włącza syrenę. Błąd tutaj to tylko ostrzeżenie.",l_auth:"Wymaga logowania",h_auth:"Odznacz dla dostępu kioskowego / anonimowego do Icinga Web.",l_user:"Użytkownik",l_pass:"Hasło",c_wifi:"WiFi",l_eth:"Ethernet (W5500)",o_eauto:"Auto (użyj, jeśli wykryty)",o_eoff:"Wyłączony (wymuś WiFi)",c_timing:"Czasy alarmu",l_poll:"Sprawdzanie (s)",l_rchk:"Szybki recheck (s)",l_thr:"Próg potwierdzeń (z rzędu)",l_init:"Alarm (s)",l_rdur:"Przypomnienie (s)",l_rint:"Przypomnienie co (min)",c_sched:"Godziny pracy",l_tz:"Strefa czasowa",l_bh:"Syrena tylko w harmonogramie",h_bh:"Alerty są zawsze widoczne; poza tymi godzinami milczy tylko syrena.",c_dev:"Urządzenie",d_ver:"Firmware",d_up:"Czas pracy",d_heap:"Wolna pamięć",c_admin:"Logowanie do panelu",h_admin:"Aby zmienić login, wypełnij oba pola.",l_fing:"Odcisk TLS (SHA1, zarezerwowane)",c_lang:"Język",b_save:"Zapisz i uruchom ponownie",
-s_ok:"System OK",s_confirming:"Potwierdzanie",s_alarm:"ALARM KRYTYCZNY",s_alarm_muted:"Alarm (syrena wyciszona)",s_unreachable:"Icinga niedostępna",s_manual:"Test ręczny",k_ethernet:"Ethernet",k_wifi:"WiFi",k_ap:"AP konfiguracyjny",unch:"(bez zmian)",blk:"Blok",from:"Od",to:"Do",days:["Pn","Wt","Śr","Cz","Pt","So","Nd"],relon:"Przekaźnik syreny: WŁ",reloff:"Przekaźnik syreny: wył",nck:"Następne sprawdzenie Icingi: ",sched:"Syrena: ",s247:"24/7",sschd:"wg harmonogramu",cerr:"Błąd własnego URL: ",saving:"Zapisywanie…",restarting:"Restart… czekam na urządzenie",expired:"Sesja wygasła — odśwież stronę",shield:"moduł",noshield:"brak modułu",up:"link aktywny",down:"brak linku",err:"Błąd: "}};
-let L=T.en,cfg=null,poll=null,last=null;
+s_ok:"System OK",s_confirming:"Potwierdzanie",s_alarm:"ALARM KRYTYCZNY",s_alarm_muted:"Alarm (syrena wyciszona)",s_unreachable:"Icinga niedostępna",s_manual:"Test ręczny",k_ethernet:"Ethernet",k_wifi:"WiFi",k_ap:"AP konfiguracyjny",unch:"(bez zmian)",blk:"Blok",from:"Od",to:"Do",days:["Pn","Wt","Śr","Cz","Pt","So","Nd"],relon:"Przekaźnik syreny: WŁ",reloff:"Przekaźnik syreny: wył",nck:"Następne sprawdzenie Icingi: ",sched:"Syrena: ",s247:"24/7",sschd:"wg harmonogramu",cerr:"Błąd własnego URL: ",saving:"Zapisywanie…",restarting:"Restart… czekam na urządzenie",expired:"Sesja wygasła — odśwież stronę",shield:"moduł",noshield:"brak modułu",up:"link aktywny",down:"brak linku",err:"Błąd: ",s_nocontact:"Brak kontaktu z urządzeniem",cfgfail:"Nie udało się wczytać ustawień — ponawiam…"}};
+let L=T.en,cfg=null,poll=null,last=null,fails=0;
 const $=id=>document.getElementById(id),F=$("f");
 const set=(id,v)=>{$(id).textContent=v==null?"":String(v)};
 const tr=()=>{document.documentElement.lang=$("lang").value;document.querySelectorAll("[data-i]").forEach(e=>{const v=L[e.dataset.i];if(v!=null)e.textContent=v});ph();if(cfg)blocks(readBlocks());if(last)show(last)}
 const ph=()=>{if(!cfg)return;F.wpass.placeholder=cfg.has_wpass?L.unch:"";F.ipass.placeholder=cfg.has_ipass?L.unch:"";F.wp.placeholder=cfg.has_webpass?L.unch:""}
-const tab=(t)=>{document.querySelectorAll("nav button").forEach(b=>b.classList.toggle("on",b.dataset.t==t));document.querySelectorAll(".tab").forEach(s=>s.classList.toggle("on",s.id=="tab-"+t));$("savebar").classList.toggle("hide",t=="dash")}
+const tab=(t)=>{document.querySelectorAll("nav button").forEach(b=>b.classList.toggle("on",b.dataset.t==t));document.querySelectorAll(".tab").forEach(s=>s.classList.toggle("on",s.id=="tab-"+t));$("savebar").classList.toggle("hide",t=="dash"||!cfg)}
 document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>tab(b.dataset.t));
 const mode=()=>{const a=F.imode.value=="1";$("simple").classList.toggle("hide",a);$("adv").classList.toggle("hide",!a);$("cred").classList.toggle("hide",!$("iauth").checked)}
 F.querySelectorAll("[name=imode]").forEach(r=>r.onchange=mode);$("iauth").onchange=mode;
@@ -1351,13 +1394,15 @@ set("ver",s.version);set("up",s.uptime);set("ip2",s.ip);set("rssi",s.rssi?s.rssi
 const getJ=async(u)=>{const r=await fetch(u,{cache:"no-store"});if(r.status==401){const e=new Error("401");e.auth=1;throw e}if(!r.ok)throw new Error("HTTP "+r.status);return r.json()}
 const expired=()=>{clearInterval(poll);poll=null;over(L.expired)}
 const over=(t)=>{const o=$("ov");o.textContent=t;o.classList.toggle("hide",!t)}
-const tick=async()=>{try{show(await getJ("/api/status"))}catch(e){if(e.auth)expired()}}
+const nocontact=()=>{$("hero").className="card hero";set("st",L.s_nocontact);set("hstate",L.s_nocontact);$("hdot").style.background="var(--muted)";set("obj","");$("cbar").classList.add("hide")};
+const tick=async()=>{try{show(await getJ("/api/status"));fails=0}catch(e){if(e.auth)return expired();if(++fails>=3)nocontact()}}
 const rel=async(r)=>{try{const x=await fetch("/toggle?r="+r,{method:"POST"});if(x.status==401)return expired();tick()}catch(e){}}
 $("tg").onclick=()=>rel(1);$("te").onclick=()=>rel(0);
-F.onsubmit=async ev=>{ev.preventDefault();set("msg",L.saving);try{const r=await fetch("/save",{method:"POST",body:new URLSearchParams(new FormData(F))});if(r.status==401)return expired();if(!r.ok)throw new Error("HTTP "+r.status)}catch(e){set("msg",L.err+e.message);return}
+F.onsubmit=async ev=>{ev.preventDefault();if(!cfg)return;set("msg",L.saving);try{const r=await fetch("/save",{method:"POST",body:new URLSearchParams(new FormData(F))});if(r.status==401)return expired();if(!r.ok)throw new Error("HTTP "+r.status)}catch(e){set("msg",L.err+e.message);return}
 clearInterval(poll);poll=null;over(L.restarting);await new Promise(r=>setTimeout(r,4000));
 const w=setInterval(async()=>{try{const r=await fetch("/api/status",{cache:"no-store"});if(r.status==401){clearInterval(w);over(L.expired)}else if(r.ok){clearInterval(w);location.reload()}}catch(e){}},2000)};
-(async()=>{try{fill(await getJ("/api/config"))}catch(e){if(e.auth)return expired()}tick();poll=setInterval(tick,3000)})();
+const load=async()=>{try{fill(await getJ("/api/config"));$("cfgerr").classList.add("hide");const on=document.querySelector("nav button.on");if(on)tab(on.dataset.t)}catch(e){if(e.auth)return expired();set("cfgerr",L.cfgfail);$("cfgerr").classList.remove("hide");setTimeout(load,3000)}};
+load();tick();poll=setInterval(tick,3000);
 </script>
 </body>
 </html>
@@ -1365,7 +1410,7 @@ const w=setInterval(async()=>{try{const r=await fetch("/api/status",{cache:"no-s
 
 void handleRoot() {
   if (!requireAuth()) return;
-  server.send(200, "text/html", PANEL_HTML);
+  server.send_P(200, "text/html", PANEL_HTML);   // no 22 KB heap copy per page load
 }
 
 // IMPROVED: Loads saved credentials and fingerprint

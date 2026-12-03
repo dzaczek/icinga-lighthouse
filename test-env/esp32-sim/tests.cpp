@@ -145,7 +145,93 @@ static void test_reliability() {
   poll_interval_ms = 30000;
 }
 
+// Tiny local Icinga stand-in for end-to-end checkIcinga() tests.
+static httplib::Server g_icinga;
+static void start_fake_icinga() {
+  auto date = [](httplib::Response& r) { r.set_header("Date", "Sat, 13 Jun 2026 07:30:00 GMT"); };
+  g_icinga.Get("/ok",   [date](const httplib::Request&, httplib::Response& r) { date(r); r.set_content("[]", "application/json"); });
+  g_icinga.Get("/prob", [date](const httplib::Request&, httplib::Response& r) { date(r); r.set_content("[{\"name\":\"x\",\"display_name\":\"X\"}]", "application/json"); });
+  g_icinga.Get("/bad",  [date](const httplib::Request&, httplib::Response& r) { date(r); r.set_content("<html>login</html>", "text/html"); });
+  g_icinga.Get("/404",  [](const httplib::Request&, httplib::Response& r) { r.status = 404; r.set_content("nope", "text/plain"); });
+  std::thread([] { g_icinga.listen("127.0.0.1", 18080); }).detach();
+  for (int i = 0; i < 100 && !g_icinga.is_running(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+}
+#define U(p) String("http://127.0.0.1:18080" p)
+
+static void poll_setup(String svc, String host, String custom) {
+  icinga_mode = 1; icinga_url_svc = svc; icinga_url_host = host; icinga_url_custom = custom;
+  alarm_confirm_count = 0; is_alarm_active = false; custom_error = "";
+  icinga_reachable = true; is_network_error = false;
+  last_successful_data_time = millis() - 1000000;   // stale
+}
+static bool fresh() { return millis() - last_successful_data_time < 5000; }
+
+static void test_clean_poll() {
+  start_fake_icinga();
+  // clean poll -> fresh + reachable
+  poll_setup(U("/ok"), U("/ok"), ""); checkIcinga();
+  CHECK(icinga_reachable && fresh() && !is_alarm_active);
+  // 200 but not JSON (e.g. SSO login page) -> not fresh, not reachable
+  poll_setup(U("/bad"), U("/ok"), ""); checkIcinga();
+  CHECK(!icinga_reachable); CHECK(!fresh());
+  // services 404 while hosts OK -> not fresh, not reachable
+  poll_setup(U("/404"), U("/ok"), ""); checkIcinga();
+  CHECK(!icinga_reachable); CHECK(!fresh());
+  // a real problem counts even if another endpoint errors
+  poll_setup(U("/prob"), U("/404"), ""); checkIcinga();
+  CHECK(alarm_confirm_count == 1); CHECK(fresh());
+  // nothing configured -> never "OK"
+  poll_setup("", "", ""); checkIcinga();
+  CHECK(!icinga_reachable); CHECK(!fresh()); CHECK(last_connection_status == "No Icinga URL");
+  // custom-only config: custom is the required source
+  poll_setup("", "", U("/ok")); checkIcinga();
+  CHECK(icinga_reachable && fresh());
+  poll_setup("", "", U("/404")); checkIcinga();
+  CHECK(!icinga_reachable); CHECK(!fresh());
+  poll_setup("", "", U("/prob")); checkIcinga();
+  CHECK(alarm_confirm_count == 1);
+  // custom as optional 3rd query: its failure is a warning only
+  poll_setup(U("/ok"), U("/ok"), U("/404")); checkIcinga();
+  CHECK(icinga_reachable && fresh()); CHECK(custom_error != "");
+  poll_setup(U("/ok"), U("/ok"), "http://127.0.0.1:1/x"); checkIcinga();
+  CHECK(icinga_reachable); CHECK(custom_error != "");
+  poll_setup(U("/ok"), U("/ok"), U("/ok")); checkIcinga();
+  CHECK(custom_error == "");
+  icinga_mode = 0; icinga_url_custom = "";
+}
+
+static void test_save_guard() {
+  // A save from a form that never loaded (only lang posted) must not wipe settings.
+  preferences.store.clear();
+  preferences.putString("ssid", "home"); preferences.putULong("poll", 30000); preferences.putInt("imode", 1);
+  server.test_args = { {"lang", "pl"} };
+  CHECK(!saveSettingsFromArgs());
+  CHECK(preferences.getString("ssid", "") == "home");
+  CHECK(preferences.getULong("poll", 0) == 30000);
+  CHECK(preferences.getInt("imode", 9) == 1);
+  // A full form with a cleared number keeps the stored number.
+  server.test_args = { {"imode", "1"}, {"ssid", "home"}, {"poll", ""}, {"rchk", "10"}, {"thr", "3"},
+                       {"init", "30"}, {"rint", "5"}, {"rdur", "15"}, {"tzn", "UTC"}, {"lang", "en"} };
+  CHECK(saveSettingsFromArgs());
+  CHECK(preferences.getULong("poll", 0) == 30000);
+  CHECK(preferences.getULong("rchk", 0) == 10000);
+  server.test_args.clear(); preferences.store.clear();
+}
+
+static void test_ap_reconnect() {
+  // Don't kick STA reconnects (channel scans) while a phone is on the config AP.
+  wifi_ssid = "home"; WiFi.st = 0; config_ap_active = true; WiFi.stations = 1;
+  last_wifi_check_time = millis() - 100000; WiFi.reconnects = 0;
+  ensureWiFiConnection(); CHECK(WiFi.reconnects == 0);
+  WiFi.stations = 0; last_wifi_check_time = millis() - 100000;
+  ensureWiFiConnection(); CHECK(WiFi.reconnects == 1);
+  WiFi.st = WL_CONNECTED; config_ap_active = false; wifi_ssid = "";
+}
+
 int main() {
+  test_clean_poll();
+  test_save_guard();
+  test_ap_reconnect();
   test_reliability();
   test_panel_page();
   test_json_api();
