@@ -95,7 +95,23 @@ static void test_json_api() {
   wifi_ssid = ""; wifi_pass = ""; last_icinga_object_name = "None";
 }
 
+static void test_panel_page() {
+  String page(PANEL_HTML);
+  CHECK(sizeof(PANEL_HTML) <= 30720);
+  CHECK(page.find("<script src") == std::string::npos);
+  CHECK(page.find("<link") == std::string::npos);
+  CHECK(page.find("@import") == std::string::npos);
+  for (const char* k : {"/api/status", "/api/config", "/save", "/toggle", "name=\"tzn\"", "name=\"iauth\"",
+                        "name=\"iurl_c\"", "name=\"ibase\"", "name=\"imode\"", "name=\"ssid\"", "name=\"wpass\"",
+                        "name=\"iurl_s\"", "name=\"iurl_h\"", "name=\"iuser\"", "name=\"ipass\"", "name=\"poll\"",
+                        "name=\"rchk\"", "name=\"thr\"", "name=\"init\"", "name=\"rint\"", "name=\"rdur\"",
+                        "name=\"ethdis\"", "name=\"bh_en\"", "name=\"wu\"", "name=\"wp\"", "name=\"fing\"", "name=\"lang\""})
+    { if (page.find(k) == std::string::npos) printf("  missing: %s\n", k); CHECK(page.find(k) != std::string::npos); }
+  CHECK(page.find("innerHTML") == std::string::npos);   // data only via textContent / value
+}
+
 int main() {
+  test_panel_page();
   test_json_api();
   test_time();
   test_icinga_modes();

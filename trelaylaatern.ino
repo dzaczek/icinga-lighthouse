@@ -63,32 +63,6 @@
 Preferences preferences;
 WebServer server(80);
 
-// --- LANGUAGE DICTIONARY STRUCT ---
-struct LangText {
-  String title;
-  String st_ok;
-  String st_err;
-  String st_warn;
-  String st_man;
-  String t_test;
-  String btn_siren;
-  String btn_end;
-  String sec_net;
-  String sec_api;
-  String sec_time;
-  String lbl_poll;
-  String lbl_rchk;
-  String lbl_thr;
-  String lbl_init;
-  String lbl_rint;
-  String lbl_rdur;
-  String lbl_eth;
-  String eth_auto;
-  String eth_off;
-  String btn_save;
-  String msg_saved;
-};
-LangText txt; // Global object holding current texts
 
 // --- CONFIGURATION ---
 String wifi_ssid = "";
@@ -224,7 +198,6 @@ unsigned long state_start_time = 0;
 
 // Declarations
 void loadSettings();
-void setLanguage(); 
 void setupWiFi();
 void setupNetwork();
 bool networkUp();
@@ -294,7 +267,6 @@ void setup() {
 
   server.on("/", handleRoot);
   server.on("/save", HTTP_POST, handleSave);
-  server.on("/toggle", handleToggle);
   server.on("/toggle", HTTP_POST, handleToggle);
   server.on("/api/status", handleApiStatus);
   server.on("/api/config", handleApiConfig);
@@ -380,56 +352,6 @@ void loop() {
 }
 
 // --- DICTIONARY LOGIC ---
-void setLanguage() {
-  if (system_lang == "pl") {
-    txt.title = "icinga-lighthouse";
-    txt.st_ok = "SYSTEM OK";
-    txt.st_err = "ALARM KRYTYCZNY";
-    txt.st_warn = "BŁĄD POŁĄCZENIA / API";
-    txt.st_man = "TRYB RĘCZNY (TEST)";
-    txt.t_test = "Test Przekaźników";
-    txt.btn_siren = "Przełącz Syrenę";
-    txt.btn_end = "ZAKONCZ TEST";
-    txt.sec_net = "Sieć WiFi";
-    txt.sec_api = "Konfiguracja Icinga DB Web";
-    txt.sec_time = "Czasy i Logika";
-    txt.lbl_poll = "Interwał sprawdzania (s)";
-    txt.lbl_rchk = "Szybki recheck przy alercie (s)";
-    txt.lbl_thr = "Próg potwierdzeń (ile z rzędu)";
-    txt.lbl_init = "Czas trwania alarmu (s)";
-    txt.lbl_rint = "Przypomnienie co (min)";
-    txt.lbl_rdur = "Czas przypomnienia (s)";
-    txt.lbl_eth = "Tryb Ethernet";
-    txt.eth_auto = "Auto (użyj jeśli wykryty)";
-    txt.eth_off = "Wyłączony (wymuś WiFi)";
-    txt.btn_save = "ZAPISZ I RESTARTUJ";
-    txt.msg_saved = "Zapisano! Restart urzadzenia...";
-  } else {
-    txt.title = "icinga-lighthouse";
-    txt.st_ok = "SYSTEM OK";
-    txt.st_err = "CRITICAL ALARM";
-    txt.st_warn = "CONNECTION / API ERROR";
-    txt.st_man = "MANUAL MODE (TEST)";
-    txt.t_test = "Relay Test";
-    txt.btn_siren = "Toggle Siren";
-    txt.btn_end = "END TEST";
-    txt.sec_net = "WiFi Network";
-    txt.sec_api = "Icinga DB Web Configuration";
-    txt.sec_time = "Timing & Logic";
-    txt.lbl_poll = "Poll Interval (s)";
-    txt.lbl_rchk = "Fast recheck on problem (s)";
-    txt.lbl_thr = "Confirm threshold (consecutive)";
-    txt.lbl_init = "Alarm Duration (s)";
-    txt.lbl_rint = "Reminder Interval (min)";
-    txt.lbl_rdur = "Reminder Duration (s)";
-    txt.lbl_eth = "Ethernet mode";
-    txt.eth_auto = "Auto (use if detected)";
-    txt.eth_off = "Disabled (force WiFi)";
-    txt.btn_save = "SAVE AND RESTART";
-    txt.msg_saved = "Saved! Rebooting device...";
-  }
-}
-
 void updateStatusLED() {
   unsigned long now = millis();
   unsigned long interval = icinga_reachable ? 1000 : 200;
@@ -1011,8 +933,6 @@ void handleSave() {
   long rint_min = server.arg("rint").toInt(); if (rint_min < 1) rint_min = 1; preferences.putULong("rint", (unsigned long)rint_min * 60 * 1000);
   long rdur_sec = server.arg("rdur").toInt(); if (rdur_sec < 1) rdur_sec = 1; preferences.putULong("rdur", (unsigned long)rdur_sec * 1000);
 
-  system_lang = server.arg("lang");
-  setLanguage();
 
   server.send(200, "application/json", "{\"ok\":true}");
   delay(1000);
@@ -1049,22 +969,6 @@ void ensureWiFiConnection() {
       WiFi.disconnect(); WiFi.reconnect();
     }
   }
-}
-
-// HTML-escape a value before placing it into the page (attribute or text), so
-// config values and Icinga object names can't break the markup or inject HTML.
-String esc(String v) {
-  String o; o.reserve(v.length() + 8);
-  for (int i = 0; i < (int)v.length(); i++) {
-    char c = v[i];
-    if      (c == '&')  o += "&amp;";
-    else if (c == '<')  o += "&lt;";
-    else if (c == '>')  o += "&gt;";
-    else if (c == '\'') o += "&#39;";
-    else if (c == '"')  o += "&quot;";
-    else                o += c;
-  }
-  return o;
 }
 
 // --- JSON API for the panel ---------------------------------------------------
@@ -1159,146 +1063,248 @@ void handleApiConfig() {
   server.send(200, "application/json", configJson());
 }
 
-// IMPROVED: Uses Chunked Transfer to avoid Heap Fragmentation
+// The whole panel: static HTML/CSS/JS, no external resources (works offline in
+// AP mode). Every dynamic value comes from /api/status and /api/config.
+static const char PANEL_HTML[] = R"PANEL(<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#0f172a">
+<title>icinga-lighthouse</title>
+<style>
+:root{--bg:#0f172a;--card:#1e293b;--line:rgba(255,255,255,.08);--text:#f8fafc;--muted:#94a3b8;--accent:#38bdf8;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444;--r:14px}
+*{box-sizing:border-box;font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
+body{margin:0;background:var(--bg);color:var(--text);padding:1rem 1rem 6rem}
+.wrap{max-width:1100px;margin:0 auto}
+header{display:flex;justify-content:space-between;align-items:center;gap:1rem;padding-bottom:.75rem;margin-bottom:1rem;border-bottom:1px solid var(--line)}
+header b{font-size:1.1rem;letter-spacing:.02em}
+.pill{display:flex;align-items:center;gap:.45rem;font-size:.85rem;color:var(--muted)}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--muted)}
+nav{display:flex;gap:.5rem;margin-bottom:1rem}
+nav button{flex:0 0 auto;min-height:44px;padding:0 1.1rem;border-radius:10px;border:1px solid var(--line);background:transparent;color:var(--muted);font-size:.95rem;cursor:pointer;display:flex;align-items:center;gap:.4rem}
+nav button.on{background:var(--card);color:var(--text);border-color:rgba(56,189,248,.5)}
+nav svg{width:18px;height:18px}
+@media(max-width:600px){nav{position:fixed;left:0;right:0;bottom:0;margin:0;padding:.5rem;background:#0b1222;border-top:1px solid var(--line);z-index:5}nav button{flex:1;justify-content:center;flex-direction:column;gap:2px;font-size:.75rem;min-height:52px}}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:1rem;align-items:start}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:1.15rem}
+.ct{display:flex;align-items:center;gap:.45rem;font-size:.85rem;color:var(--muted);margin-bottom:.75rem;text-transform:uppercase;letter-spacing:.05em}
+.ct svg{width:16px;height:16px}
+.big{font-size:1.9rem;font-weight:700;line-height:1.15;word-break:break-word}
+.sub{font-size:.85rem;color:var(--muted);margin-top:.6rem;word-break:break-word}
+.hero{border-left:6px solid var(--muted)}
+.s-ok{border-left-color:var(--ok)}.s-ok .big{color:var(--ok)}
+.s-warn{border-left-color:var(--warn)}.s-warn .big{color:var(--warn)}
+.s-err{border-left-color:var(--err)}.s-err .big{color:var(--err)}
+.bar{height:8px;border-radius:4px;background:rgba(255,255,255,.08);margin-top:.75rem;overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:var(--warn);transition:width .3s}
+dl{display:grid;grid-template-columns:auto 1fr;gap:.45rem 1rem;margin:0;font-size:.92rem}
+dt{color:var(--muted)}dd{margin:0;word-break:break-word}
+label{display:block;font-size:.85rem;color:var(--muted);margin:.8rem 0 .3rem}
+input,select{width:100%;min-height:46px;padding:0 .8rem;border-radius:10px;border:1px solid rgba(255,255,255,.14);background:#0f172a;color:var(--text);font-size:1rem}
+input:focus,select:focus{outline:2px solid var(--accent);outline-offset:1px}
+.hint{font-size:.78rem;color:var(--muted);margin-top:.35rem;line-height:1.35}
+.row{display:flex;gap:.75rem}.row>*{flex:1}
+.chk{display:flex;align-items:center;gap:.6rem;min-height:46px;margin:.6rem 0 0;color:var(--text);font-size:.95rem;cursor:pointer}
+.chk input{width:22px;min-height:22px;height:22px;accent-color:var(--accent)}
+.seg{display:flex;background:#0f172a;border:1px solid rgba(255,255,255,.14);border-radius:10px;padding:3px;gap:3px}
+.seg label{flex:1;margin:0;text-align:center;min-height:40px;line-height:40px;border-radius:8px;cursor:pointer;color:var(--muted);font-size:.92rem}
+.seg input{display:none}
+.seg input:checked+span{color:var(--text)}
+.seg label:has(input:checked){background:var(--card);box-shadow:0 0 0 1px rgba(56,189,248,.5)}
+.days{display:flex;flex-wrap:wrap;gap:.4rem;margin-top:.4rem}
+.days label{margin:0}
+.days input{display:none}
+.days span{display:inline-block;min-width:46px;min-height:40px;line-height:40px;text-align:center;border-radius:9px;border:1px solid rgba(255,255,255,.14);color:var(--muted);font-size:.85rem;cursor:pointer}
+.days input:checked+span{background:rgba(56,189,248,.18);border-color:var(--accent);color:var(--text)}
+.blk{border-top:1px solid var(--line);margin-top:1rem;padding-top:.6rem}
+.btn{min-height:48px;width:100%;border:0;border-radius:10px;background:var(--accent);color:#0f172a;font-weight:600;font-size:1rem;cursor:pointer;margin-top:.8rem}
+.btn.red{background:var(--err);color:#fff}
+.btn.ghost{background:transparent;border:1px solid rgba(255,255,255,.2);color:var(--text)}
+.save{position:sticky;bottom:.75rem;margin-top:1rem;display:flex;gap:.75rem;align-items:center;background:rgba(15,23,42,.92);padding:.6rem;border-radius:12px;border:1px solid var(--line)}
+.save .btn{margin:0}
+@media(max-width:600px){.save{bottom:5.2rem}}
+#msg{font-size:.85rem;color:var(--muted)}
+.hide{display:none!important}
+.tab{display:none}.tab.on{display:block}
+.overlay{position:fixed;inset:0;background:rgba(15,23,42,.92);display:flex;align-items:center;justify-content:center;z-index:9;font-size:1.2rem;text-align:center;padding:2rem}
+a{color:var(--accent)}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header><b>icinga-lighthouse</b><div class="pill"><span class="dot" id="hdot"></span><span id="hstate">…</span></div></header>
+
+<nav>
+<button type="button" data-t="dash" class="on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg><span data-i="t_dash">Dashboard</span></button>
+<button type="button" data-t="set"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg><span data-i="t_set">Settings</span></button>
+<button type="button" data-t="sys"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9zM9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg><span data-i="t_sys">System</span></button>
+</nav>
+
+<section class="tab on" id="tab-dash">
+<div class="grid">
+<div class="card hero" id="hero">
+<div class="ct"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0"/></svg><span data-i="c_status">Status</span></div>
+<div class="big" id="st">…</div>
+<div class="sub" id="obj"></div>
+<div class="bar hide" id="cbar"><i id="cfill"></i></div>
+<div class="sub hide" id="cerr"></div>
+</div>
+<div class="card">
+<div class="ct"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12.6a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0M2 8.8a15 15 0 0 1 20 0"/><circle cx="12" cy="20" r="1"/></svg><span data-i="c_link">Connection</span></div>
+<div class="big" id="lk">…</div>
+<div class="sub"><span>IP</span> <span id="ip"></span></div>
+<div class="sub" id="info"></div>
+</div>
+<div class="card">
+<div class="ct"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg><span data-i="c_time">Device time</span></div>
+<div class="big" id="tm">--</div>
+<div class="sub" id="tzs"></div>
+<div class="sub" id="nck"></div>
+</div>
+<div class="card">
+<div class="ct"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v10M18.4 6.6a9 9 0 1 1-12.8 0"/></svg><span data-i="c_test">Siren test</span></div>
+<div class="sub" id="rel"></div>
+<button type="button" class="btn" id="tg" data-i="b_toggle">Toggle siren</button>
+<button type="button" class="btn red hide" id="te" data-i="b_end">End test</button>
+<div class="hint" data-i="h_test">Pauses automation for 60 s.</div>
+</div>
+</div>
+</section>
+
+<form id="f" autocomplete="off">
+<section class="tab" id="tab-set">
+<div class="grid">
+<div class="card">
+<div class="ct" data-i="c_icinga">Icinga</div>
+<div class="seg">
+<label><input type="radio" name="imode" value="0"><span data-i="m_simple">Simple</span></label>
+<label><input type="radio" name="imode" value="1"><span data-i="m_adv">More options</span></label>
+</div>
+<div id="simple">
+<label data-i="l_base">Server address</label>
+<input type="text" name="ibase" placeholder="http://192.168.1.100:8080" inputmode="url">
+<div class="hint" data-i="h_base">Icinga Web address. Critical services and down hosts are checked automatically.</div>
+</div>
+<div id="adv">
+<label data-i="l_svc">Services URL (critical)</label><input type="text" name="iurl_s" inputmode="url">
+<label data-i="l_host">Hosts URL (down)</label><input type="text" name="iurl_h" inputmode="url">
+<label data-i="l_cust">Custom URL (optional)</label><input type="text" name="iurl_c" inputmode="url">
+<div class="hint" data-i="h_cust">Icinga DB Web list (JSON). Any result triggers the siren. An error here is only a warning.</div>
+</div>
+<label class="chk"><input type="checkbox" name="iauth" value="1" id="iauth"><span data-i="l_auth">Requires login</span></label>
+<div class="hint" data-i="h_auth">Untick for kiosk / anonymous access to Icinga Web.</div>
+<div id="cred">
+<label data-i="l_user">User</label><input type="text" name="iuser">
+<label data-i="l_pass">Password</label><input type="password" name="ipass">
+</div>
+</div>
+
+<div class="card">
+<div class="ct" data-i="c_wifi">WiFi</div>
+<label>SSID</label><input type="text" name="ssid">
+<label data-i="l_pass">Password</label><input type="password" name="wpass">
+<label data-i="l_eth">Ethernet (W5500)</label>
+<select name="ethdis"><option value="0" data-i="o_eauto">Auto (use if detected)</option><option value="1" data-i="o_eoff">Disabled (force WiFi)</option></select>
+</div>
+
+<div class="card">
+<div class="ct" data-i="c_timing">Alarm timing</div>
+<div class="row"><div><label data-i="l_poll">Poll (s)</label><input type="number" name="poll" min="1"></div><div><label data-i="l_rchk">Recheck (s)</label><input type="number" name="rchk" min="1"></div></div>
+<label data-i="l_thr">Confirm threshold (polls in a row)</label><input type="number" name="thr" min="1">
+<div class="row"><div><label data-i="l_init">Alarm (s)</label><input type="number" name="init" min="1"></div><div><label data-i="l_rdur">Reminder (s)</label><input type="number" name="rdur" min="1"></div></div>
+<label data-i="l_rint">Reminder every (min)</label><input type="number" name="rint" min="1">
+</div>
+
+<div class="card">
+<div class="ct" data-i="c_sched">Business hours</div>
+<label data-i="l_tz">Time zone</label><select name="tzn" id="tzn"></select>
+<label class="chk"><input type="checkbox" name="bh_en" value="1" id="bh"><span data-i="l_bh">Siren only within schedule</span></label>
+<div class="hint" data-i="h_bh">Alerts are always shown; outside these hours only the siren is silent.</div>
+<div id="blocks"></div>
+</div>
+</div>
+</section>
+
+<section class="tab" id="tab-sys">
+<div class="grid">
+<div class="card">
+<div class="ct" data-i="c_dev">Device</div>
+<dl>
+<dt data-i="d_ver">Firmware</dt><dd id="ver"></dd>
+<dt data-i="d_up">Uptime</dt><dd id="up"></dd>
+<dt>IP</dt><dd id="ip2"></dd>
+<dt>RSSI</dt><dd id="rssi"></dd>
+<dt data-i="d_heap">Free heap</dt><dd id="heap"></dd>
+<dt>Ethernet</dt><dd id="eth"></dd>
+</dl>
+<div class="sub"><a href="https://github.com/dzaczek/icinga-lighthouse" target="_blank" rel="noopener">github.com/dzaczek/icinga-lighthouse</a></div>
+</div>
+<div class="card">
+<div class="ct" data-i="c_admin">Panel login</div>
+<label data-i="l_user">User</label><input type="text" name="wu">
+<label data-i="l_pass">Password</label><input type="password" name="wp">
+<div class="hint" data-i="h_admin">To change the login, fill in both fields.</div>
+<label data-i="l_fing">TLS fingerprint (SHA1, reserved)</label><input type="text" name="fing" placeholder="AA:BB:CC…">
+</div>
+<div class="card">
+<div class="ct" data-i="c_lang">Language</div>
+<select name="lang" id="lang"><option value="en">English</option><option value="pl">Polski</option></select>
+</div>
+</div>
+</section>
+
+<div class="save hide" id="savebar"><span id="msg"></span><button type="submit" class="btn" data-i="b_save" style="max-width:320px;margin-left:auto">Save &amp; restart</button></div>
+</form>
+</div>
+<div class="overlay hide" id="ov"></div>
+
+<script>
+const T={en:{t_dash:"Dashboard",t_set:"Settings",t_sys:"System",c_status:"Status",c_link:"Connection",c_time:"Device time",c_test:"Siren test",b_toggle:"Toggle siren",b_end:"End test",h_test:"Pauses automation for 60 s.",c_icinga:"Icinga",m_simple:"Simple",m_adv:"More options",l_base:"Server address",h_base:"Icinga Web address. Critical services and down hosts are checked automatically.",l_svc:"Services URL (critical)",l_host:"Hosts URL (down)",l_cust:"Custom URL (optional)",h_cust:"Icinga DB Web list (JSON). Any result triggers the siren. An error here is only a warning.",l_auth:"Requires login",h_auth:"Untick for kiosk / anonymous access to Icinga Web.",l_user:"User",l_pass:"Password",c_wifi:"WiFi",l_eth:"Ethernet (W5500)",o_eauto:"Auto (use if detected)",o_eoff:"Disabled (force WiFi)",c_timing:"Alarm timing",l_poll:"Poll (s)",l_rchk:"Recheck (s)",l_thr:"Confirm threshold (polls in a row)",l_init:"Alarm (s)",l_rdur:"Reminder (s)",l_rint:"Reminder every (min)",c_sched:"Business hours",l_tz:"Time zone",l_bh:"Siren only within schedule",h_bh:"Alerts are always shown; outside these hours only the siren is silent.",c_dev:"Device",d_ver:"Firmware",d_up:"Uptime",d_heap:"Free heap",c_admin:"Panel login",h_admin:"To change the login, fill in both fields.",l_fing:"TLS fingerprint (SHA1, reserved)",c_lang:"Language",b_save:"Save & restart",
+s_ok:"System OK",s_confirming:"Confirming",s_alarm:"CRITICAL ALARM",s_alarm_muted:"Alarm (siren muted)",s_unreachable:"Icinga unreachable",s_manual:"Manual test",k_ethernet:"Ethernet",k_wifi:"WiFi",k_ap:"Setup AP",unch:"(unchanged)",blk:"Block",from:"From",to:"To",days:["Mon","Tue","Wed","Thu","Fri","Sat","Sun"],relon:"Siren relay: ON",reloff:"Siren relay: off",nck:"Next Icinga check: ",sched:"Siren: ",s247:"24/7",sschd:"scheduled",cerr:"Custom URL error: ",saving:"Saving…",restarting:"Restarting… waiting for the device",expired:"Session expired — reload the page",shield:"shield",noshield:"no shield",up:"link up",down:"link down",err:"Error: "},
+pl:{t_dash:"Pulpit",t_set:"Ustawienia",t_sys:"System",c_status:"Stan",c_link:"Połączenie",c_time:"Czas urządzenia",c_test:"Test syreny",b_toggle:"Przełącz syrenę",b_end:"Zakończ test",h_test:"Wstrzymuje automatykę na 60 s.",c_icinga:"Icinga",m_simple:"Prosty",m_adv:"Więcej opcji",l_base:"Adres serwera",h_base:"Adres Icinga Web. Krytyczne usługi i niedostępne hosty są sprawdzane automatycznie.",l_svc:"URL usług (critical)",l_host:"URL hostów (down)",l_cust:"Własny URL (opcjonalny)",h_cust:"Lista z Icinga DB Web (JSON). Każdy wynik włącza syrenę. Błąd tutaj to tylko ostrzeżenie.",l_auth:"Wymaga logowania",h_auth:"Odznacz dla dostępu kioskowego / anonimowego do Icinga Web.",l_user:"Użytkownik",l_pass:"Hasło",c_wifi:"WiFi",l_eth:"Ethernet (W5500)",o_eauto:"Auto (użyj, jeśli wykryty)",o_eoff:"Wyłączony (wymuś WiFi)",c_timing:"Czasy alarmu",l_poll:"Sprawdzanie (s)",l_rchk:"Szybki recheck (s)",l_thr:"Próg potwierdzeń (z rzędu)",l_init:"Alarm (s)",l_rdur:"Przypomnienie (s)",l_rint:"Przypomnienie co (min)",c_sched:"Godziny pracy",l_tz:"Strefa czasowa",l_bh:"Syrena tylko w harmonogramie",h_bh:"Alerty są zawsze widoczne; poza tymi godzinami milczy tylko syrena.",c_dev:"Urządzenie",d_ver:"Firmware",d_up:"Czas pracy",d_heap:"Wolna pamięć",c_admin:"Logowanie do panelu",h_admin:"Aby zmienić login, wypełnij oba pola.",l_fing:"Odcisk TLS (SHA1, zarezerwowane)",c_lang:"Język",b_save:"Zapisz i uruchom ponownie",
+s_ok:"System OK",s_confirming:"Potwierdzanie",s_alarm:"ALARM KRYTYCZNY",s_alarm_muted:"Alarm (syrena wyciszona)",s_unreachable:"Icinga niedostępna",s_manual:"Test ręczny",k_ethernet:"Ethernet",k_wifi:"WiFi",k_ap:"AP konfiguracyjny",unch:"(bez zmian)",blk:"Blok",from:"Od",to:"Do",days:["Pn","Wt","Śr","Cz","Pt","So","Nd"],relon:"Przekaźnik syreny: WŁ",reloff:"Przekaźnik syreny: wył",nck:"Następne sprawdzenie Icingi: ",sched:"Syrena: ",s247:"24/7",sschd:"wg harmonogramu",cerr:"Błąd własnego URL: ",saving:"Zapisywanie…",restarting:"Restart… czekam na urządzenie",expired:"Sesja wygasła — odśwież stronę",shield:"moduł",noshield:"brak modułu",up:"link aktywny",down:"brak linku",err:"Błąd: "}};
+let L=T.en,cfg=null,poll=null,last=null;
+const $=id=>document.getElementById(id),F=$("f");
+const set=(id,v)=>{$(id).textContent=v==null?"":String(v)};
+const tr=()=>{document.documentElement.lang=$("lang").value;document.querySelectorAll("[data-i]").forEach(e=>{const v=L[e.dataset.i];if(v!=null)e.textContent=v});ph();if(cfg)blocks(readBlocks());if(last)show(last)}
+const ph=()=>{if(!cfg)return;F.wpass.placeholder=cfg.has_wpass?L.unch:"";F.ipass.placeholder=cfg.has_ipass?L.unch:"";F.wp.placeholder=cfg.has_webpass?L.unch:""}
+const tab=(t)=>{document.querySelectorAll("nav button").forEach(b=>b.classList.toggle("on",b.dataset.t==t));document.querySelectorAll(".tab").forEach(s=>s.classList.toggle("on",s.id=="tab-"+t));$("savebar").classList.toggle("hide",t=="dash")}
+document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>tab(b.dataset.t));
+const mode=()=>{const a=F.imode.value=="1";$("simple").classList.toggle("hide",a);$("adv").classList.toggle("hide",!a);$("cred").classList.toggle("hide",!$("iauth").checked)}
+F.querySelectorAll("[name=imode]").forEach(r=>r.onchange=mode);$("iauth").onchange=mode;
+$("lang").onchange=()=>{L=T[$("lang").value]||T.en;tr()};
+const el=(tag,attrs,text)=>{const e=document.createElement(tag);for(const k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e}
+const readBlocks=()=>{const r=[];for(let i=0;i<4;i++){let d=0;for(let j=0;j<7;j++){const c=F["b"+i+"d"+j];if(c&&c.checked)d|=1<<j}r.push({days:d,s:+(F["bs"+i]||{}).value||0,e:+(F["be"+i]||{}).value||0})}return r}
+const blocks=(bl)=>{const box=$("blocks");box.replaceChildren();bl.forEach((b,i)=>{const w=el("div",{class:"blk"});w.append(el("div",{class:"hint"},L.blk+" "+(i+1)));const ds=el("div",{class:"days"});L.days.forEach((n,j)=>{const lb=el("label");const c=el("input",{type:"checkbox",name:"b"+i+"d"+j,value:"1"});c.checked=!!(b.days&(1<<j));lb.append(c,el("span",{},n));ds.append(lb)});w.append(ds);const row=el("div",{class:"row"});[["bs",L.from,b.s],["be",L.to,b.e]].forEach(([k,t,v])=>{const d=el("div");d.append(el("label",{},t+" (0-23)"));const n=el("input",{type:"number",name:k+i,min:"0",max:"23"});n.value=v;d.append(n);row.append(d)});w.append(row);box.append(w)})}
+const fill=(c)=>{cfg=c;["ssid","ibase","iurl_s","iurl_h","iurl_c","iuser","wu","fing","poll","rchk","thr","init","rint","rdur"].forEach(k=>{F[k].value=c[k]==null?"":c[k]});F.ethdis.value=c.ethdis?"1":"0";F.querySelector("[name=imode][value='"+(c.imode?1:0)+"']").checked=true;$("iauth").checked=!!c.iauth;$("bh").checked=!!c.bh_en;const z=$("tzn");z.replaceChildren();c.tz_list.forEach(n=>{const o=el("option",{value:n},n);if(n==c.tzn)o.selected=true;z.append(o)});$("lang").value=c.lang=="pl"?"pl":"en";L=T[$("lang").value];blocks(c.blocks);mode();tr()}
+const CLS={ok:"s-ok",confirming:"s-warn",alarm:"s-err",alarm_muted:"s-warn",unreachable:"s-warn",manual:"s-warn"};
+const DOT={ok:"var(--ok)",confirming:"var(--warn)",alarm:"var(--err)",alarm_muted:"var(--warn)",unreachable:"var(--warn)",manual:"var(--warn)"};
+const show=(s)=>{last=s;const h=$("hero");h.className="card hero "+(CLS[s.state]||"");set("st",L["s_"+s.state]||s.state);set("hstate",L["s_"+s.state]||s.state);$("hdot").style.background=DOT[s.state]||"";
+set("obj",s.object&&s.object!="None"?s.object:"");const cf=s.state=="confirming";$("cbar").classList.toggle("hide",!cf);$("cfill").style.width=cf?Math.min(100,100*s.confirm/s.threshold)+"%":"0";if(cf)set("obj",s.confirm+"/"+s.threshold+"  "+s.object);
+$("cerr").classList.toggle("hide",!s.custom_error);set("cerr",s.custom_error?L.cerr+s.custom_error:"");
+set("lk",L["k_"+s.link]||s.link);set("ip",s.ip);set("info",s.info);set("tm",s.time);set("tzs",s.tz+" · "+L.sched+(s.schedule=="24/7"?L.s247:L.sschd));set("nck",s.next_check?L.nck+s.next_check:"");
+set("rel",s.relay1?L.relon:L.reloff);$("te").classList.toggle("hide",!s.manual);
+set("ver",s.version);set("up",s.uptime);set("ip2",s.ip);set("rssi",s.rssi?s.rssi+" dBm":"–");set("heap",Math.round(s.heap/1024)+" KB");set("eth",(s.eth_present?L.shield:L.noshield)+(s.eth_present?" · "+(s.eth_link?L.up:L.down):""))}
+const getJ=async(u)=>{const r=await fetch(u,{cache:"no-store"});if(r.status==401){const e=new Error("401");e.auth=1;throw e}if(!r.ok)throw new Error("HTTP "+r.status);return r.json()}
+const expired=()=>{clearInterval(poll);poll=null;over(L.expired)}
+const over=(t)=>{const o=$("ov");o.textContent=t;o.classList.toggle("hide",!t)}
+const tick=async()=>{try{show(await getJ("/api/status"))}catch(e){if(e.auth)expired()}}
+const rel=async(r)=>{try{const x=await fetch("/toggle?r="+r,{method:"POST"});if(x.status==401)return expired();tick()}catch(e){}}
+$("tg").onclick=()=>rel(1);$("te").onclick=()=>rel(0);
+F.onsubmit=async ev=>{ev.preventDefault();set("msg",L.saving);try{const r=await fetch("/save",{method:"POST",body:new URLSearchParams(new FormData(F))});if(r.status==401)return expired();if(!r.ok)throw new Error("HTTP "+r.status)}catch(e){set("msg",L.err+e.message);return}
+clearInterval(poll);poll=null;over(L.restarting);await new Promise(r=>setTimeout(r,4000));
+const w=setInterval(async()=>{try{const r=await fetch("/api/status",{cache:"no-store"});if(r.status==401){clearInterval(w);over(L.expired)}else if(r.ok){clearInterval(w);location.reload()}}catch(e){}},2000)};
+(async()=>{try{fill(await getJ("/api/config"))}catch(e){if(e.auth)return expired()}tick();poll=setInterval(tick,3000)})();
+</script>
+</body>
+</html>
+)PANEL";
+
 void handleRoot() {
   if (!requireAuth()) return;
-
-  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-  server.send(200, "text/html", "");
-
-  #define SEND_HTML(x) server.sendContent(x)
-
-  String s = "<!DOCTYPE html><html><head>";
-  s += "<meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1'>";
-  s += "<title>" + txt.title + "</title>";
-  s += "<style>body{font-family:Segoe UI,sans-serif;padding:10px;background:#f4f4f9;color:#333;}";
-  s += ".status{padding:15px;border-radius:5px;margin-bottom:15px;color:white;text-align:center;font-weight:bold;}";
-  s += ".ok{background:#28a745;} .err{background:#dc3545;} .warn{background:#ffc107;color:black;}";
-  s += "button{padding:10px;width:100%;margin:5px 0;background:#007bff;color:white;border:none;border-radius:4px;cursor:pointer;}";
-  s += "button:hover{background:#0056b3;} input,select{width:100%;padding:8px;margin:5px 0;box-sizing:border-box;border:1px solid #ccc;}";
-  s += ".group{background:white;padding:15px;margin-bottom:15px;border-radius:5px;box-shadow:0 2px 5px rgba(0,0,0,0.05);}";
-  s += ".head-link{font-size:12px;color:#666;text-decoration:none;}</style></head><body>";
-  SEND_HTML(s);
-
-  SEND_HTML("<h2>" + txt.title + "</h2>");
-  SEND_HTML("<a href='https://github.com/dzaczek/icinga-lighthouse' class='head-link' target='_blank'>GitHub: dzaczek/icinga-lighthouse</a><br><br>");
-
-  if (manual_override_active) SEND_HTML("<div class='status warn'>" + txt.st_man + "</div>");
-  else if (!icinga_reachable) SEND_HTML("<div class='status warn'>" + txt.st_warn + "</div>");
-  else if (is_alarm_active && !alertsAllowedNow()) SEND_HTML("<div class='status warn'>" + txt.st_err + " (quiet hours, siren muted): " + esc(last_icinga_object_name) + "</div>");
-  else if (is_alarm_active) SEND_HTML("<div class='status err'>" + txt.st_err + ": " + esc(last_icinga_object_name) + "</div>");
-  else if (alarm_confirm_count > 0) SEND_HTML("<div class='status warn'>CONFIRMING " + String(alarm_confirm_count) + "/" + String(confirm_threshold) + ": " + esc(last_icinga_object_name) + "</div>");
-  else SEND_HTML("<div class='status ok'>" + txt.st_ok + "</div>");
-
-  String link_kind;
-#ifdef LINUX_SIM
-  link_kind = "WiFi (sim)";
-#else
-  link_kind = eth_active ? "Ethernet (W5500)" : (wifi_connected_mode ? "WiFi" : "AP config");
-#endif
-  SEND_HTML("<p>Link: " + link_kind + " &middot; IP: " + localIPStr() + "</p>");
-  SEND_HTML("<p>Info: " + last_connection_status + "</p>");
-  if (last_next_check.length() > 0) SEND_HTML("<p>Icinga next check: " + esc(last_next_check) + "</p>");
-  String bh_info = bh_enabled ? " &middot; siren: scheduled" : " &middot; siren: 24/7";
-  SEND_HTML("<p>Device time: " + localTimeStr() + bh_info + "</p>");
-
-  SEND_HTML("<div class='group'><h3>" + txt.t_test + "</h3>");
-  SEND_HTML("<button onclick=\"location.href='/toggle?r=1'\">" + txt.btn_siren + "</button>");
-  if (manual_override_active) SEND_HTML("<button style='background:#dc3545' onclick=\"location.href='/toggle?r=0'\">" + txt.btn_end + "</button>");
-  SEND_HTML("</div>");
-
-  SEND_HTML("<form action='/save' method='POST'>");
-  
-  s = "<div class='group'><h3>" + txt.sec_net + "</h3>";
-  s += "<label>SSID:</label><input type='text' name='ssid' value='" + esc(wifi_ssid) + "'>";
-  s += "<label>Pass:</label><input type='password' name='wpass' placeholder='(leave blank = unchanged)'>";
-  s += "</div>";
-  SEND_HTML(s);
-
-  s = "<div class='group'><h3>Ethernet (W5500)</h3>";
-#ifdef LINUX_SIM
-  s += "<small style='color:gray'>n/a in simulator</small>";
-#else
-  s += "<small style='color:gray'>Shield: " + String(eth_present ? "detected" : "not detected") +
-       " &middot; Link: " + String(eth_active ? "up" : "down") + "</small>";
-#endif
-  s += "<label>" + txt.lbl_eth + ":</label><select name='ethdis'>";
-  s += "<option value='0' " + String(!eth_disabled ? "selected" : "") + ">" + txt.eth_auto + "</option>";
-  s += "<option value='1' " + String(eth_disabled ? "selected" : "") + ">" + txt.eth_off + "</option>";
-  s += "</select></div>";
-  SEND_HTML(s);
-
-  s = "<div class='group'><h3>Security / Admin</h3>";
-  s += "<label>Web User:</label><input type='text' name='wu' value='" + esc(web_user) + "'>";
-  s += "<label>Web Pass:</label><input type='password' name='wp' placeholder='(leave blank = unchanged)'>";
-  s += "<label>TLS Fingerprint (SHA1):</label><input type='text' name='fing' placeholder='AA:BB:CC...' value='" + esc(tls_fingerprint) + "'>";
-  s += "<small style='color:gray'>Leave empty for Insecure Mode (no validation)</small>";
-  s += "</div>";
-  SEND_HTML(s);
-
-  s = "<div class='group'><h3>" + txt.sec_api + "</h3>";
-  s += "<small style='color:gray'>Icinga DB Web JSON API. Filters (is_acknowledged=n &amp; in_downtime=n &amp; is_flapping=n) keep muted problems out.</small>";
-  s += "<label>Mode:</label><select name='imode'><option value='0' " + String(icinga_mode == 0 ? "selected" : "") + ">Simple</option><option value='1' " + String(icinga_mode == 1 ? "selected" : "") + ">Advanced</option></select>";
-  s += "<label>Server address (simple):</label><input type='text' name='ibase' value='" + esc(icinga_base) + "'>";
-  s += "<label><input type='checkbox' style='width:auto' name='iauth' value='1' " + String(icinga_auth ? "checked" : "") + "> Requires login</label>";
-  s += "<label>URL Services (Critical):</label><input type='text' name='iurl_s' value='" + esc(icinga_url_svc) + "'>";
-  s += "<label>URL Hosts (Down):</label><input type='text' name='iurl_h' value='" + esc(icinga_url_host) + "'>";
-  s += "<label>URL Custom (advanced):</label><input type='text' name='iurl_c' value='" + esc(icinga_url_custom) + "'>";
-  s += "<label>Web User:</label><input type='text' name='iuser' value='" + esc(icinga_user) + "'>";
-  s += "<label>Web Pass:</label><input type='password' name='ipass' placeholder='(leave blank = unchanged)'>";
-  s += "</div>";
-  SEND_HTML(s);
-
-  s = "<div class='group'><h3>" + txt.sec_time + "</h3>";
-  s += "<label>" + txt.lbl_poll + ":</label><input type='number' name='poll' value='" + String(poll_interval_ms / 1000) + "'>";
-  s += "<label>" + txt.lbl_rchk + ":</label><input type='number' name='rchk' value='" + String(recheck_interval_ms / 1000) + "'>";
-  s += "<label>" + txt.lbl_thr + ":</label><input type='number' name='thr' min='1' value='" + String(confirm_threshold) + "'>";
-  s += "<label>" + txt.lbl_init + ":</label><input type='number' name='init' value='" + String(init_alarm_duration_ms / 1000) + "'>";
-  s += "<label>" + txt.lbl_rint + ":</label><input type='number' name='rint' value='" + String(reminder_interval_ms / 60000) + "'>";
-  s += "<label>" + txt.lbl_rdur + ":</label><input type='number' name='rdur' value='" + String(reminder_duration_ms / 1000) + "'>";
-  s += "</div>";
-  SEND_HTML(s);
-
-  SEND_HTML("<div class='group'><h3>Business Hours (siren schedule)</h3>");
-  SEND_HTML("<small style='color:gray'>Alerts are always detected and shown; the siren only sounds when 'now' matches a block below. Tick the days and set the hour window per block (a block with no days ticked is off). Time comes from Icinga's HTTP Date header.</small>");
-  s = "<label>Restrict siren to schedule:</label><select name='bh_en'>";
-  s += "<option value='0' " + String(!bh_enabled ? "selected" : "") + ">Off (24/7)</option>";
-  s += "<option value='1' " + String(bh_enabled ? "selected" : "") + ">On</option></select>";
-  SEND_HTML(s);
-
-  const char* dn[7] = { "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" };
-  for (int i = 0; i < BH_BLOCKS; i++) {
-    s = "<div style='border-top:1px solid #eee;margin-top:8px;padding-top:6px'>";
-    s += "<small style='color:gray'>Block " + String(i + 1) + " — days</small><div>";
-    for (int d = 0; d < 7; d++) {
-      bool on = bh_days[i] & (1 << d);
-      s += "<label style='display:inline-block;width:auto;margin:0 8px 4px 0;font-size:13px'>";
-      s += "<input type='checkbox' style='width:auto;margin-right:3px' name='b" + String(i) + "d" + String(d) + "' value='1' " + String(on ? "checked" : "") + ">" + dn[d] + "</label>";
-    }
-    s += "</div><div style='display:flex;gap:8px'>";
-    s += "<span style='flex:1'><label>From (0-23)</label><input type='number' name='bs" + String(i) + "' min='0' max='23' value='" + String(bh_s[i]) + "'></span>";
-    s += "<span style='flex:1'><label>To (0-23)</label><input type='number' name='be" + String(i) + "' min='0' max='23' value='" + String(bh_e[i]) + "'></span>";
-    s += "</div></div>";
-    SEND_HTML(s);
-  }
-
-  s = "<label>Time zone:</label><select name='tzn'>";
-  for (int i = 0; i < TZ_COUNT; i++)
-    s += "<option value='" + String(TZ_TABLE[i].name) + "' " + String(tz_name == TZ_TABLE[i].name ? "selected" : "") + ">" + TZ_TABLE[i].name + "</option>";
-  s += "</select>";
-  s += "<small style='color:gray'>Device time now: " + localTimeStr() + "</small></div>";
-  SEND_HTML(s);
-
-  s = "<div class='group'><h3>Language / Język</h3>";
-  s += "<select name='lang'>";
-  s += "<option value='en' " + String(system_lang == "en" ? "selected" : "") + ">English</option>";
-  s += "<option value='pl' " + String(system_lang == "pl" ? "selected" : "") + ">Polski</option>";
-  s += "</select></div>";
-  SEND_HTML(s);
-
-  SEND_HTML("<button type='submit'>" + txt.btn_save + "</button></form></body></html>");
-  
-  server.sendContent(""); 
+  server.send(200, "text/html", PANEL_HTML);
 }
 
 // IMPROVED: Loads saved credentials and fingerprint
@@ -1343,7 +1349,6 @@ void loadSettings() {
   reminder_interval_ms = preferences.getULong("rint", reminder_interval_ms);
   reminder_duration_ms = preferences.getULong("rdur", reminder_duration_ms);
 
-  setLanguage();
 }
 
 String getUptimeStr() {
