@@ -37,6 +37,7 @@
   #include <esp_task_wdt.h>
   #include <esp_timer.h>
   #include <ESPmDNS.h>
+  #include <WiFiUdp.h>
   
   // Configuration for Real ESP32
   // ... (Wokwi or Physical)
@@ -61,7 +62,7 @@
 #define RELAY_ON  HIGH  
 #define RELAY_OFF LOW   
 
-#define FW_VERSION "5.4.0"
+#define FW_VERSION "5.5.0"
 #define DEVICE_HOSTNAME "lighthouse"   // DHCP hostname + mDNS name (lighthouse.local)
 
 Preferences preferences;
@@ -187,6 +188,30 @@ unsigned long auth_lock_until = 0;             // millis deadline; 0 = not locke
 bool time_valid = false;
 time_t sync_epoch = 0;             // UTC epoch at the last sync
 unsigned long sync_millis = 0;     // millis() at the last sync
+int time_src = 0;                  // 0 = none, 1 = Icinga "Date" header, 2 = NTP
+unsigned long ntp_ok_ms = 0;       // millis() of the last good NTP reply (valid while time_src == 2)
+String ntp_server = "pool.ntp.org"; // "" = NTP off (Icinga Date header only)
+const unsigned long NTP_FRESH_MS = 2UL * 3600000UL;   // Icinga's Date is ignored while NTP is this fresh
+
+// Static IP (per interface). Empty DNS = use the gateway.
+bool wifi_static = false, eth_static = false;
+String wifi_ip, wifi_mask, wifi_gw, wifi_dns;
+String eth_ip, eth_mask, eth_gw, eth_dns;
+String save_error = "";            // why the last saveSettingsFromArgs() refused
+
+// USB serial console (emergency configuration over the cable).
+bool console_log = true;           // "log off" silences poll/error logs for good
+unsigned long console_last_input = 0;   // millis() of the last keystroke (0 = none)
+bool console_ui = false;           // split screen: commands on top, log window at the bottom
+bool console_restart = false;      // set by save / reboot / factory-reset
+int term_rows = 24;
+#define LOG_N 6
+String log_ring[LOG_N];
+int log_head = 0, log_n = 0;
+struct Pending { String key, val; bool isInt; };
+#define PEND_N 24
+Pending pend[PEND_N];
+int pend_n = 0;
 
 struct TzEntry { const char* name; const char* posix; };
 const TzEntry TZ_TABLE[] = {
@@ -246,6 +271,11 @@ bool queryCustomEndpoint(String url);
 void logIcingaError(const String& type, const String& what, const String& detail);
 String readSnippet(Stream& s);
 void captureHttpDate(String d);
+void logLine(const String& s);
+void alarmPhase(String& phase, long& left);
+long nextPollIn();
+void pollConsole();
+void maintainNtp();
 bool alertsAllowedNow();
 String localTimeStr();
 void updateRelayLogic();
@@ -321,6 +351,7 @@ void loop() {
   esp_task_wdt_reset();
 #endif
   server.handleClient();
+  pollConsole();
   unsigned long current_millis = millis();
   updateStatusLED();
 
@@ -365,13 +396,14 @@ void loop() {
 #endif
   static unsigned long link_up_since = 0;
   if (ap_mode) link_up_since = 0;
-  else if (link_up_since == 0) link_up_since = current_millis | 1;
+  else if (link_up_since == 0) link_up_since = current_millis ? current_millis : 1;
   if (!ap_mode && config_ap_active && current_millis - link_up_since > 60000) {
     WiFi.softAPdisconnect(true);
     config_ap_active = false;
   }
   if (!ap_mode) {
     if (networkUp()) {
+       maintainNtp();
        // Adaptive cadence: while a fresh problem is still being confirmed
        // (count between 1 and threshold-1) poll fast, so we don't wait a full
        // poll_interval for the next confirmation. Otherwise use the normal rate.
@@ -493,7 +525,7 @@ void checkIcinga() {
     is_network_error = false;
   }
 
-  Serial.println("[checkIcinga] problem=" + String(problem ? 1 : 0) +
+  logLine("[checkIcinga] problem=" + String(problem ? 1 : 0) +
                  " confirm=" + String(alarm_confirm_count) + "/" + String(confirm_threshold) +
                  " alarm=" + String(is_alarm_active ? 1 : 0) + (any_error ? " error" : ""));
 }
@@ -546,7 +578,70 @@ bool parseHttpDate(const String& in, time_t& out) {
 void captureHttpDate(String d) {
   time_t e;
   if (!parseHttpDate(d, e)) return;
+  if (time_src == 2 && millis() - ntp_ok_ms < NTP_FRESH_MS) return;   // NTP wins while fresh
+  sync_epoch = e; sync_millis = millis(); time_valid = true; time_src = 1;
+}
+
+// --- NTP (own SNTP client: one UDP request, works over WiFi and the W5500) ---
+void ntpBuildRequest(uint8_t* p) {
+  memset(p, 0, 48);
+  p[0] = 0x23;                       // LI = 0, version 4, mode 3 (client)
+}
+
+// Transmit timestamp of a server reply -> UTC epoch.
+bool ntpParse(const uint8_t* p, size_t n, time_t& out) {
+  if (n < 48) return false;
+  if ((p[0] & 7) != 4) return false;          // not a server reply
+  if (p[1] == 0 || p[1] > 15) return false;   // stratum 0 = kiss-o'-death / invalid
+  uint32_t secs = ((uint32_t)p[40] << 24) | ((uint32_t)p[41] << 16) | ((uint32_t)p[42] << 8) | p[43];
+  if (secs < 2208988800UL) return false;
+  out = (time_t)(secs - 2208988800UL);
+  return true;
+}
+
+void setClockFromNtp(time_t e) {
   sync_epoch = e; sync_millis = millis(); time_valid = true;
+  time_src = 2; ntp_ok_ms = millis();
+}
+
+#ifndef LINUX_SIM
+bool ntpQuery(UDP& udp, const String& host) {
+  uint8_t pkt[48];
+  ntpBuildRequest(pkt);
+  if (!udp.begin(2390)) return false;
+  bool ok = false;
+  if (udp.beginPacket(host.c_str(), 123)) {
+    udp.write(pkt, 48);
+    if (udp.endPacket()) {
+      unsigned long t0 = millis();
+      while (millis() - t0 < 1500) {
+        if (udp.parsePacket() >= 48) {
+          udp.read(pkt, 48);
+          time_t e;
+          if (ntpParse(pkt, 48, e)) { setClockFromNtp(e); ok = true; }
+          break;
+        }
+        delay(10);
+      }
+    }
+  }
+  udp.stop();
+  return ok;
+}
+#endif
+
+// Sync once the link is up, then hourly; after a failure retry every 60 s.
+void maintainNtp() {
+  static unsigned long last_try = 0;
+  static bool tried = false, last_ok = false;
+  if (ntp_server == "") return;
+  if (tried && millis() - last_try < (last_ok ? 3600000UL : 60000UL)) return;
+  tried = true; last_try = millis();
+#ifndef LINUX_SIM
+  if (eth_active) { EthernetUDP u; last_ok = ntpQuery(u, ntp_server); }
+  else            { WiFiUDP u;     last_ok = ntpQuery(u, ntp_server); }
+  logLine(String("[ntp] ") + ntp_server + (last_ok ? " ok" : " no reply"));
+#endif
 }
 
 // UTC epoch at a given millis() reading (unsigned subtraction survives the 49.7-day wrap).
@@ -790,7 +885,7 @@ void logIcingaError(const String& type, const String& what, const String& detail
   ErrEntry& e = err_log[err_head];
   e.when = when; e.type = type; e.what = what; e.url = cur_query_url; e.detail = detail; e.count = 1;
   if (err_count < ERR_LOG_N) err_count++;
-  Serial.println("[icinga-error] " + type + " " + what + " " + cur_query_url + " " + detail);
+  logLine("[icinga-error] " + type + " " + what + " " + cur_query_url + " " + detail);
 }
 
 // First bytes of an error response body (Icinga's message), printable only.
@@ -860,6 +955,14 @@ void setupWiFi() {
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   WiFi.setTxPower(WIFI_POWER_11dBm); 
+#ifndef LINUX_SIM
+  if (wifi_static) {
+    IPAddress ip, mask, gw, dns;
+    ip.fromString(wifi_ip); mask.fromString(wifi_mask); gw.fromString(wifi_gw);
+    if (!dns.fromString(wifi_dns)) dns = gw;
+    WiFi.config(ip, gw, mask, dns);
+  }
+#endif
   
   WiFi.begin(wifi_ssid.c_str(), wifi_pass.c_str());
   int retries = 0;
@@ -911,7 +1014,15 @@ bool setupEthernet() {
   uint8_t mac[6] = { 0x02, (uint8_t)(id >> 32), (uint8_t)(id >> 24),
                      (uint8_t)(id >> 16), (uint8_t)(id >> 8), (uint8_t)id };
 
-  int ok = Ethernet.begin(mac, 8000, 4000);   // DHCP, 8s timeout
+  int ok = 1;
+  if (eth_static) {
+    IPAddress ip, mask, gw, dns;
+    ip.fromString(eth_ip); mask.fromString(eth_mask); gw.fromString(eth_gw);
+    if (!dns.fromString(eth_dns)) dns = gw;
+    Ethernet.begin(mac, ip, dns, gw, mask);
+  } else {
+    ok = Ethernet.begin(mac, 8000, 4000);     // DHCP, 8s timeout
+  }
   eth_present = (Ethernet.hardwareStatus() != EthernetNoHardware);
   if (!eth_present) { last_connection_status = "No W5500"; return false; }
 
@@ -953,6 +1064,44 @@ String localIPStr() {
 unsigned long effectiveWatchdogMs() {
   unsigned long w = 2 * poll_interval_ms + 30000;
   return w > watchdog_timeout_ms ? w : watchdog_timeout_ms;
+}
+
+static long secsLeft(unsigned long dur, unsigned long elapsed) {
+  return elapsed >= dur ? 0 : (long)((dur - elapsed + 999) / 1000);
+}
+
+// What the siren does now and for how long (for the panel countdown):
+// "siren" (sounding, until it stops), "pause" (until the next reminder),
+// "muted" (outside business hours, until the schedule allows it), "" otherwise.
+void alarmPhase(String& phase, long& left) {
+  phase = ""; left = 0;
+  if (manual_override_active || is_network_error || !is_alarm_active) return;
+  if (!alertsAllowedNow()) {
+    phase = "muted"; left = -1;
+    struct tm lt;
+    if (!localTm(lt)) return;
+    time_t now = epochAt(millis());
+    time_t hour0 = now - (lt.tm_min * 60 + lt.tm_sec);     // start of the local hour
+    for (int k = 1; k <= 7 * 24; k++) {
+      time_t c = hour0 + (time_t)k * 3600;
+      struct tm x; localtime_r(&c, &x);
+      if (scheduleAllows(x)) { left = (long)(c - now); break; }
+    }
+    return;
+  }
+  unsigned long el = millis() - state_start_time;
+  switch (current_state) {
+    case STATE_INITIAL_ALARM:  phase = "siren"; left = secsLeft(init_alarm_duration_ms, el); break;
+    case STATE_COOLDOWN:       phase = "pause"; left = secsLeft(reminder_interval_ms, el); break;
+    case STATE_REMINDER_ALARM: phase = "siren"; left = secsLeft(reminder_duration_ms, el); break;
+    default: break;
+  }
+}
+
+// Seconds until the next Icinga query.
+long nextPollIn() {
+  bool confirming = (alarm_confirm_count > 0 && alarm_confirm_count < confirm_threshold);
+  return secsLeft(confirming ? recheck_interval_ms : poll_interval_ms, millis() - last_poll_time);
 }
 
 void updateRelayLogic() {
@@ -1058,7 +1207,7 @@ bool saveSettingsFromArgs();
 void handleSave() {
   if (!requireAuth()) return;
   if (!saveSettingsFromArgs()) {
-    server.send(400, "application/json", "{\"ok\":false,\"error\":\"incomplete form\"}");
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"" + save_error + "\"}");
     return;
   }
   server.send(200, "application/json", "{\"ok\":true}");
@@ -1076,11 +1225,54 @@ bool numArg(const char* name, long& out) {
   return true;
 }
 
+bool validIp(const String& s) {
+  const char* p = s.c_str();
+  int parts = 0;
+  while (true) {
+    int v = 0, d = 0;
+    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); d++; p++; if (d > 3) return false; }
+    if (d == 0 || v > 255) return false;
+    parts++;
+    if (*p == '.' && parts < 4) { p++; continue; }
+    return *p == 0 && parts == 4;
+  }
+}
+
+bool validHost(const String& s) {
+  if (s.length() == 0 || s.length() > 63) return false;
+  for (unsigned int i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-')) return false;
+  }
+  return true;
+}
+
+// ip + mask + gateway must be valid; DNS may be empty (then the gateway is used).
+bool validStatic(const String& ip, const String& mask, const String& gw, const String& dns) {
+  return validIp(ip) && validIp(mask) && validIp(gw) && (dns.length() == 0 || validIp(dns));
+}
+
+String trimmedArg(const char* name) { String v = server.arg(name); v.trim(); return v; }
+
 bool saveSettingsFromArgs() {
   // Every panel form posts imode (a radio, always checked) and poll; without
   // them this is not a complete form (e.g. the config never loaded) -> refuse,
   // instead of wiping WiFi, Icinga, timings and the schedule.
-  if (!server.hasArg("imode") || !server.hasArg("poll")) return false;
+  save_error = "";
+  if (!server.hasArg("imode") || !server.hasArg("poll")) { save_error = "incomplete form"; return false; }
+
+  // Validate before writing anything: a bad static IP or NTP host is refused whole.
+  bool n_wst = server.arg("wst") == "1", n_est = server.arg("est") == "1";
+  if (n_wst && !validStatic(trimmedArg("wip"), trimmedArg("wmask"), trimmedArg("wgw"), trimmedArg("wdns")))
+    save_error = "WiFi: invalid static IP / mask / gateway / DNS";
+  if (n_est && !validStatic(trimmedArg("eip"), trimmedArg("emask"), trimmedArg("egw"), trimmedArg("edns")))
+    save_error = "Ethernet: invalid static IP / mask / gateway / DNS";
+  String n_ntp = ntp_server;
+  if (server.hasArg("ntps")) {
+    n_ntp = server.arg("ntps") == "custom" ? trimmedArg("ntpc") : trimmedArg("ntps");
+    if (n_ntp.length() > 0 && !validHost(n_ntp)) save_error = "invalid NTP server name";
+  }
+  if (save_error.length() > 0) return false;
 
   String new_ssid = server.arg("ssid");
   String new_pass = server.arg("wpass");
@@ -1145,6 +1337,13 @@ bool saveSettingsFromArgs() {
   if (numArg("init", n)) preferences.putULong("init", (unsigned long)constrain(n, 1L, 3600L) * 1000);
   if (numArg("rint", n)) preferences.putULong("rint", (unsigned long)constrain(n, 1L, 1440L) * 60 * 1000);
   if (numArg("rdur", n)) preferences.putULong("rdur", (unsigned long)constrain(n, 1L, 3600L) * 1000);
+  preferences.putInt("wst", n_wst ? 1 : 0);
+  preferences.putString("wip", trimmedArg("wip"));  preferences.putString("wmask", trimmedArg("wmask"));
+  preferences.putString("wgw", trimmedArg("wgw"));  preferences.putString("wdns", trimmedArg("wdns"));
+  preferences.putInt("est", n_est ? 1 : 0);
+  preferences.putString("eip", trimmedArg("eip"));  preferences.putString("emask", trimmedArg("emask"));
+  preferences.putString("egw", trimmedArg("egw"));  preferences.putString("edns", trimmedArg("edns"));
+  if (server.hasArg("ntps")) preferences.putString("ntp", n_ntp);
 
 
   return true;
@@ -1224,6 +1423,14 @@ String statusJson() {
   doc["relay1"] = digitalRead(RELAY_1_PIN) == RELAY_ON;
   doc["manual"] = manual_override_active;
   doc["custom_error"] = custom_error;
+  String ph; long left;
+  alarmPhase(ph, left);
+  doc["phase"] = ph;
+  doc["phase_left"] = left;
+  doc["next_poll"] = nextPollIn();
+  doc["time_src"] = time_src == 2 ? "ntp" : (time_src == 1 ? "icinga" : "none");
+  doc["time_host"] = time_src == 2 ? ntp_server : String("");
+  doc["time_age"] = time_valid ? (long)((millis() - sync_millis) / 1000) : -1L;
   JsonArray errs = doc.createNestedArray("errors");
   for (int i = 0; i < err_count; i++) {
     const ErrEntry& e = errAt(i);
@@ -1269,6 +1476,9 @@ String configJson() {
     b["days"] = bh_days[i]; b["s"] = bh_s[i]; b["e"] = bh_e[i];
   }
   doc["tzn"] = tz_name;
+  doc["ntp"] = ntp_server;
+  doc["wst"] = wifi_static; doc["wip"] = wifi_ip; doc["wmask"] = wifi_mask; doc["wgw"] = wifi_gw; doc["wdns"] = wifi_dns;
+  doc["est"] = eth_static;  doc["eip"] = eth_ip;  doc["emask"] = eth_mask;  doc["egw"] = eth_gw;  doc["edns"] = eth_dns;
   JsonArray tzl = doc.createNestedArray("tz_list");
   for (int i = 0; i < TZ_COUNT; i++) tzl.add(TZ_TABLE[i].name);
   String out;
@@ -1284,6 +1494,253 @@ void handleApiStatus() {
 void handleApiConfig() {
   if (!requireAuth()) return;
   server.send(200, "application/json", configJson());
+}
+
+
+// --- USB serial console (emergency configuration over the cable) -------------
+// Line commands at 115200. Changes are staged until "save". "ui on" splits the
+// terminal: commands on top, a fixed window with the last log lines at the bottom.
+
+bool logAllowed() {
+  return console_log && (console_last_input == 0 || millis() - console_last_input > 120000UL);
+}
+
+void drawLogBox() {
+  int top = term_rows - LOG_N - 1;             // separator row; log rows below it
+  String o = "\x1b" "7";                         // save cursor
+  o += "\x1b[" + String(top) + ";1H\x1b[2K-------- log (newest at the bottom) --------";
+  for (int i = 0; i < LOG_N; i++) {
+    o += "\x1b[" + String(top + 1 + i) + ";1H\x1b[2K";
+    if (i >= LOG_N - log_n) o += log_ring[(log_head - (LOG_N - 1 - i) + LOG_N) % LOG_N];
+  }
+  o += "\x1b" "8";                               // restore cursor
+  Serial.print(o);
+}
+
+void logLine(const String& s) {
+  String l = s.length() > 110 ? s.substring(0, 110) : s;
+  log_head = (log_head + 1) % LOG_N;
+  log_ring[log_head] = l;
+  if (log_n < LOG_N) log_n++;
+  if (console_ui) { if (console_log) drawLogBox(); }
+  else if (logAllowed()) Serial.println(s);
+}
+
+String consoleShow();
+
+void uiEnter() {
+  int region = term_rows - LOG_N - 2;          // last row of the scrolling command area
+  Serial.print("\x1b[2J\x1b[1;" + String(region) + "r\x1b[1;1H");
+  Serial.print(consoleShow());
+  drawLogBox();
+  Serial.print("\x1b[" + String(region) + ";1H> ");
+#ifndef LINUX_SIM
+  Serial.setDebugOutput(false);                 // core [E] messages would break the layout
+#endif
+}
+
+void uiExit() {
+  Serial.print("\x1b[r\x1b[2J\x1b[1;1H");
+#ifndef LINUX_SIM
+  Serial.setDebugOutput(true);
+#endif
+}
+
+void stage(const String& key, const String& val, bool isInt) {
+  for (int i = 0; i < pend_n; i++) if (pend[i].key == key) { pend[i].val = val; pend[i].isInt = isInt; return; }
+  if (pend_n < PEND_N) { pend[pend_n].key = key; pend[pend_n].val = val; pend[pend_n].isInt = isInt; pend_n++; }
+}
+
+// Staged value of a key, or the given current value.
+String eff(const char* key, const String& cur) {
+  for (int i = 0; i < pend_n; i++) if (pend[i].key == key) return pend[i].val;
+  return cur;
+}
+
+void consoleCommit() {
+  for (int i = 0; i < pend_n; i++) {
+    if (pend[i].isInt) preferences.putInt(pend[i].key.c_str(), pend[i].val.toInt());
+    else               preferences.putString(pend[i].key.c_str(), pend[i].val);
+  }
+  pend_n = 0;
+}
+
+static String b01(bool b) { return b ? "1" : "0"; }
+static String setOrEmpty(const char* key, const String& cur) { return eff(key, cur).length() ? "set" : "empty"; }
+static String ipLine(const char* st, bool cur_st, const char* ip, const String& cip, const char* m, const String& cm,
+                     const char* gw, const String& cgw, const char* dns, const String& cdns) {
+  if (eff(st, b01(cur_st)) != "1") return "dhcp";
+  String d = eff(dns, cdns);
+  return "static " + eff(ip, cip) + " / " + eff(m, cm) + " gw " + eff(gw, cgw) + " dns " + (d.length() ? d : String("(gateway)"));
+}
+
+String consoleShow() {
+  String o = "--- settings" + String(pend_n ? " (* = unsaved changes, type save)" : "") + " ---\r\n";
+  o += "WiFi      ssid=\"" + eff("ssid", wifi_ssid) + "\" pass=" + setOrEmpty("wpass", wifi_pass) +
+       " ip=" + ipLine("wst", wifi_static, "wip", wifi_ip, "wmask", wifi_mask, "wgw", wifi_gw, "wdns", wifi_dns) + "\r\n";
+  o += "Ethernet  " + String(eff("ethdis", b01(eth_disabled)) == "1" ? "off" : "on (auto)") +
+       " ip=" + ipLine("est", eth_static, "eip", eth_ip, "emask", eth_mask, "egw", eth_gw, "edns", eth_dns) + "\r\n";
+  String mode = eff("imode", String(icinga_mode));
+  o += "Icinga    " + (mode == "1" ? String("more options (own URLs)") : "url=" + eff("ibase", icinga_base)) +
+       " login=" + (eff("iauth", b01(icinga_auth)) == "1" ? "on" : "off") +
+       " user=" + eff("iuser", icinga_user) + " pass=" + setOrEmpty("ipass", icinga_pass) + "\r\n";
+  o += "Panel     user=" + eff("wu", web_user) + " pass=" + setOrEmpty("wp", web_pass) + "\r\n";
+  String n = eff("ntp", ntp_server);
+  o += "NTP       " + (n.length() ? n : String("off (time from Icinga)")) + "\r\n";
+  if (pend_n) {
+    o += "Unsaved:";
+    for (int i = 0; i < pend_n; i++) o += " " + pend[i].key + "*";
+    o += "\r\n";
+  }
+  return o;
+}
+
+String consoleStatus() {
+  String ph; long left;
+  alarmPhase(ph, left);
+  String o = "State     " + String(manual_override_active ? "manual test" : !icinga_reachable ? "Icinga unreachable" :
+             is_alarm_active ? "ALARM" : alarm_confirm_count > 0 ? "confirming" : "ok");
+  if (is_alarm_active) o += " (" + last_icinga_object_name + ")";
+  if (ph.length()) o += ", " + ph + (left >= 0 ? " " + String(left) + " s" : String(""));
+  o += "\r\nLink      " + String(eth_active ? "ethernet" : (WiFi.status() == WL_CONNECTED ? "wifi" : "none / setup AP")) +
+       "  IP " + localIPStr() + "\r\n";
+  o += "Icinga    " + last_connection_status + "\r\n";
+  o += "Time      " + localTimeStr() + " " + tz_name + " (" + (time_src == 2 ? "NTP " + ntp_server : time_src == 1 ? String("Icinga") : String("unknown")) + ")\r\n";
+  o += "Uptime    " + getUptimeStr() + ", v" FW_VERSION "\r\n";
+  return o;
+}
+
+static String nextWord(String& rest) {
+  rest.trim();
+  int sp = rest.indexOf(' ');
+  String w = sp < 0 ? rest : rest.substring(0, sp);
+  rest = sp < 0 ? String("") : rest.substring(sp + 1);
+  rest.trim();
+  return w;
+}
+
+static const char* CONSOLE_HELP =
+  "Commands (changes wait for 'save'):\r\n"
+  "  status | show | help\r\n"
+  "  wifi ssid <name>   wifi pass <pw>   wifi off\r\n"
+  "  wifi dhcp          wifi static <ip> <mask> <gw> [dns]\r\n"
+  "  eth on|off         eth dhcp         eth static <ip> <mask> <gw> [dns]\r\n"
+  "  admin user <u>     admin pass <p>             (panel login)\r\n"
+  "  icinga url <http://server:port>   icinga user <u>   icinga pass <p>   icinga login on|off\r\n"
+  "  ntp <host>|off     e.g. ntp.metas.ch, ch.pool.ntp.org, pool.ntp.org\r\n"
+  "  ui on|off          split screen with a log window at the bottom\r\n"
+  "  log on|off         save | discard | reboot | factory-reset yes\r\n";
+
+// Static IP command: "<ip> <mask> <gw> [dns]" for prefix "w" (WiFi) or "e" (Ethernet).
+static String stageStatic(const String& pfx, String rest) {
+  String ip = nextWord(rest), mask = nextWord(rest), gw = nextWord(rest), dns = nextWord(rest);
+  if (gw.length() == 0) return "Usage: " + String(pfx == "w" ? "wifi" : "eth") + " static <ip> <mask> <gw> [dns]\r\n";
+  if (!validStatic(ip, mask, gw, dns)) return "Invalid address.\r\n";
+  stage(pfx + "st", "1", true); stage(pfx + "ip", ip, false); stage(pfx + "mask", mask, false);
+  stage(pfx + "gw", gw, false); stage(pfx + "dns", dns, false);
+  return "OK (unsaved)\r\n";
+}
+
+String consoleLine(String line) {
+  String rest = line;
+  String cmd = nextWord(rest);
+  String sub = (cmd == "wifi" || cmd == "eth" || cmd == "admin" || cmd == "icinga" || cmd == "log" || cmd == "ui")
+               ? nextWord(rest) : String("");
+  const String OK = "OK (unsaved)\r\n";
+  if (cmd == "" ) return "";
+  if (cmd == "help" || cmd == "?") return CONSOLE_HELP;
+  if (cmd == "show") return consoleShow();
+  if (cmd == "status") return consoleStatus();
+  if (cmd == "wifi") {
+    if (sub == "ssid" && rest.length()) { stage("ssid", rest, false); return OK; }
+    if (sub == "pass" && rest.length()) { stage("wpass", rest, false); return OK; }
+    if (sub == "off")  { stage("ssid", "", false); stage("wpass", "", false); return "OK (unsaved). The setup AP still comes up when there is no link.\r\n"; }
+    if (sub == "dhcp") { stage("wst", "0", true); return OK; }
+    if (sub == "static") return stageStatic("w", rest);
+  }
+  if (cmd == "eth") {
+    if (sub == "on" || sub == "off") { stage("ethdis", sub == "off" ? "1" : "0", true); return OK; }
+    if (sub == "dhcp") { stage("est", "0", true); return OK; }
+    if (sub == "static") return stageStatic("e", rest);
+  }
+  if (cmd == "admin") {
+    if (sub == "user" && rest.length()) { stage("wu", rest, false); return OK; }
+    if (sub == "pass" && rest.length()) { stage("wp", rest, false); return OK; }
+  }
+  if (cmd == "icinga") {
+    if (sub == "url" && rest.length()) {
+      stage("imode", "0", true); stage("ibase", rest, false);
+      stage("iurl_s", simpleUrlSvc(rest), false); stage("iurl_h", simpleUrlHost(rest), false);
+      return OK;
+    }
+    if (sub == "user" && rest.length()) { stage("iuser", rest, false); return OK; }
+    if (sub == "pass" && rest.length()) { stage("ipass", rest, false); return OK; }
+    if (sub == "login" && (rest == "on" || rest == "off")) { stage("iauth", rest == "on" ? "1" : "0", true); return OK; }
+  }
+  if (cmd == "ntp" && rest.length()) {
+    if (rest == "off") { stage("ntp", "", false); return OK; }
+    if (!validHost(rest)) return "Invalid host name.\r\n";
+    stage("ntp", rest, false); return OK;
+  }
+  if (cmd == "log" && (sub == "on" || sub == "off")) { console_log = (sub == "on"); return "Log " + sub + "\r\n"; }
+  if (cmd == "ui" && (sub == "on" || sub == "off")) {
+    if (sub == "on") { console_ui = true; Serial.print("\x1b[999;999H\x1b[6n"); uiEnter(); }   // asks the terminal for its size
+    else if (console_ui) { console_ui = false; uiExit(); }
+    return "";
+  }
+  if (cmd == "discard") { pend_n = 0; return "Unsaved changes dropped.\r\n"; }
+  if (cmd == "save") {
+    if (!pend_n) return "Nothing to save.\r\n";
+    consoleCommit(); console_restart = true; return "Saved. Restarting...\r\n";
+  }
+  if (cmd == "reboot") { console_restart = true; return "Restarting...\r\n"; }
+  if (cmd == "factory-reset") {
+    if (rest != "yes") return "This erases ALL settings. Type: factory-reset yes\r\n";
+    preferences.clear(); console_restart = true; return "Erased. Restarting...\r\n";
+  }
+  return "Unknown command. Type help\r\n";
+}
+
+static void consolePrompt() { Serial.print("> "); }
+
+void pollConsole() {
+  static String buf, esc;
+  static bool in_esc = false;
+  while (Serial.available() > 0) {
+    int c = Serial.read();
+    if (c < 0) break;
+    console_last_input = millis() ? millis() : 1;   // 0 means "no input yet"
+    if (in_esc) {                                // escape sequence: arrow keys, terminal size reply
+      esc += (char)c;
+      if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '~' || esc.length() > 16) {
+        if (c == 'R' && esc.startsWith("[")) {   // "\e[rows;colsR"
+          int rows = esc.substring(1, esc.indexOf(';') > 0 ? esc.indexOf(';') : 1).toInt();
+          if (rows >= 12 && rows <= 200 && rows != term_rows) { term_rows = rows; if (console_ui) uiEnter(); }
+        }
+        in_esc = false; esc = "";
+      }
+      continue;
+    }
+    if (c == 27) { in_esc = true; esc = ""; continue; }
+    if (c == '\r' || c == '\n') {
+      if (buf.length() == 0) continue;
+      Serial.print("\r\n");
+      String out = consoleLine(buf);
+      buf = "";
+      Serial.print(out);
+      consolePrompt();
+      if (console_restart) { delay(500); ESP.restart(); }
+      continue;
+    }
+    if (c == 8 || c == 127) {
+      if (buf.length()) { buf = buf.substring(0, buf.length() - 1); Serial.print("\b \b"); }
+      continue;
+    }
+    if (c < 32 || buf.length() > 200) continue;
+    bool mask = buf.indexOf("pass ") >= 0;        // never echo passwords
+    buf += (char)c;
+    Serial.print(mask ? '*' : (char)c);
+  }
 }
 
 // The whole panel: static HTML/CSS/JS, no external resources (works offline in
@@ -1374,6 +1831,7 @@ a{color:var(--accent)}
 <div class="sub" id="obj"></div>
 <div class="bar hide" id="cbar"><i id="cfill"></i></div>
 <div class="sub hide" id="cerr"></div>
+<div class="sub" id="phase"></div>
 </div>
 <div class="card">
 <div class="ct"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12.6a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0M2 8.8a15 15 0 0 1 20 0"/><circle cx="12" cy="20" r="1"/></svg><span data-i="c_link">Connection</span></div>
@@ -1386,6 +1844,7 @@ a{color:var(--accent)}
 <div class="big" id="tm">--</div>
 <div class="sub" id="tzs"></div>
 <div class="sub" id="nck"></div>
+<div class="sub" id="tsrc"></div>
 </div>
 <div class="card">
 <div class="ct"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v10M18.4 6.6a9 9 0 1 1-12.8 0"/></svg><span data-i="c_test">Siren test</span></div>
@@ -1434,8 +1893,21 @@ a{color:var(--accent)}
 <div class="ct" data-i="c_wifi">WiFi</div>
 <label>SSID</label><input type="text" name="ssid">
 <label data-i="l_pass">Password</label><input type="password" name="wpass">
-<label data-i="l_eth">Ethernet (W5500)</label>
+<label data-i="l_ipm">IP address</label>
+<select name="wst"><option value="0">DHCP</option><option value="1" data-i="o_static">Static</option></select>
+<div id="wsf"><div class="row"><div><label>IP</label><input name="wip" inputmode="decimal" placeholder="10.10.100.50"></div><div><label data-i="l_mask">Mask</label><input name="wmask" inputmode="decimal" placeholder="255.255.255.0"></div></div>
+<div class="row"><div><label data-i="l_gw">Gateway</label><input name="wgw" inputmode="decimal"></div><div><label>DNS</label><input name="wdns" inputmode="decimal"></div></div>
+<div class="hint" data-i="h_dns">Empty DNS = gateway.</div></div>
+</div>
+
+<div class="card">
+<div class="ct" data-i="l_eth">Ethernet (W5500)</div>
 <select name="ethdis"><option value="0" data-i="o_eauto">Auto (use if detected)</option><option value="1" data-i="o_eoff">Disabled (force WiFi)</option></select>
+<label data-i="l_ipm">IP address</label>
+<select name="est"><option value="0">DHCP</option><option value="1" data-i="o_static">Static</option></select>
+<div id="esf"><div class="row"><div><label>IP</label><input name="eip" inputmode="decimal" placeholder="10.0.0.50"></div><div><label data-i="l_mask">Mask</label><input name="emask" inputmode="decimal" placeholder="255.255.255.0"></div></div>
+<div class="row"><div><label data-i="l_gw">Gateway</label><input name="egw" inputmode="decimal"></div><div><label>DNS</label><input name="edns" inputmode="decimal"></div></div>
+<div class="hint" data-i="h_dns">Empty DNS = gateway.</div></div>
 </div>
 
 <div class="card">
@@ -1449,6 +1921,9 @@ a{color:var(--accent)}
 <div class="card">
 <div class="ct" data-i="c_sched">Business hours</div>
 <label data-i="l_tz">Time zone</label><select name="tzn" id="tzn"></select>
+<label data-i="l_ntp">Time server (NTP)</label>
+<select name="ntps"><option value="ntp.metas.ch" data-i="o_metas">METAS (Switzerland)</option><option value="ch.pool.ntp.org" data-i="o_poolch">Pool: Switzerland</option><option value="europe.pool.ntp.org" data-i="o_pooleu">Pool: Europe</option><option value="pool.ntp.org" data-i="o_pool">Pool: global</option><option value="custom" data-i="o_custom">Custom…</option><option value="" data-i="o_ntpoff">Off (time from Icinga only)</option></select>
+<div id="ntpcw"><label data-i="l_ntpc">NTP server (name or IP)</label><input name="ntpc" placeholder="time.example.lan"></div>
 <label class="chk"><input type="checkbox" name="bh_en" value="1" id="bh"><span data-i="l_bh">Siren only within schedule</span></label>
 <div class="hint" data-i="h_bh">Alerts are always shown; outside these hours only the siren is silent.</div>
 <div id="blocks"></div>
@@ -1491,10 +1966,10 @@ a{color:var(--accent)}
 
 <script>
 const T={en:{t_dash:"Dashboard",t_set:"Settings",t_sys:"System",c_status:"Status",c_link:"Connection",c_time:"Device time",c_test:"Siren test",b_toggle:"Toggle siren",b_end:"End test",h_test:"Pauses automation for 60 s.",c_icinga:"Icinga",m_simple:"Simple",m_adv:"More options",l_base:"Server address",h_base:"Icinga Web address. Critical services and down hosts are checked automatically.",l_svc:"Services URL (critical)",l_host:"Hosts URL (down)",l_cust:"Custom URL (optional)",h_cust:"Icinga DB Web list (JSON). Any result triggers the siren. An error here is only a warning.",l_auth:"Requires login",h_auth:"Untick for kiosk / anonymous access to Icinga Web.",l_user:"User",l_pass:"Password",c_wifi:"WiFi",l_eth:"Ethernet (W5500)",o_eauto:"Auto (use if detected)",o_eoff:"Disabled (force WiFi)",c_timing:"Alarm timing",l_poll:"Poll (s)",l_rchk:"Recheck (s)",l_thr:"Confirm threshold (polls in a row)",l_init:"Alarm (s)",l_rdur:"Reminder (s)",l_rint:"Reminder every (min)",c_sched:"Business hours",l_tz:"Time zone",l_bh:"Siren only within schedule",h_bh:"Alerts are always shown; outside these hours only the siren is silent.",c_dev:"Device",d_ver:"Firmware",d_up:"Uptime",d_heap:"Free heap",c_admin:"Panel login",h_admin:"To change the login, fill in both fields.",l_fing:"TLS fingerprint (SHA1, reserved)",c_lang:"Language",b_save:"Save & restart",
-s_ok:"System OK",s_confirming:"Confirming",s_alarm:"CRITICAL ALARM",s_alarm_muted:"Alarm (siren muted)",s_unreachable:"Icinga unreachable",s_manual:"Manual test",k_ethernet:"Ethernet",k_wifi:"WiFi",k_ap:"Setup AP",unch:"(unchanged)",blk:"Block",from:"From",to:"To",days:["Mon","Tue","Wed","Thu","Fri","Sat","Sun"],relon:"Siren relay: ON",reloff:"Siren relay: off",nck:"Next Icinga check: ",sched:"Siren: ",s247:"24/7",sschd:"scheduled",cerr:"Custom URL error: ",saving:"Saving…",restarting:"Restarting… waiting for the device",expired:"Session expired — reload the page",shield:"shield",noshield:"no shield",up:"link up",down:"link down",err:"Error: ",c_err:"Icinga errors (latest first)",s_nocontact:"No contact with device",cfgfail:"Could not load settings — retrying…"},
+s_ok:"System OK",s_confirming:"Confirming",s_alarm:"CRITICAL ALARM",s_alarm_muted:"Alarm (siren muted)",s_unreachable:"Icinga unreachable",s_manual:"Manual test",k_ethernet:"Ethernet",k_wifi:"WiFi",k_ap:"Setup AP",unch:"(unchanged)",blk:"Block",from:"From",to:"To",days:["Mon","Tue","Wed","Thu","Fri","Sat","Sun"],relon:"Siren relay: ON",reloff:"Siren relay: off",nck:"Next Icinga check: ",sched:"Siren: ",s247:"24/7",sschd:"scheduled",cerr:"Custom URL error: ",saving:"Saving…",restarting:"Restarting… waiting for the device",expired:"Session expired — reload the page",shield:"shield",noshield:"no shield",up:"link up",down:"link down",err:"Error: ",c_err:"Icinga errors (latest first)",s_nocontact:"No contact with device",cfgfail:"Could not load settings — retrying…",o_static:"Static",l_ipm:"IP address",l_mask:"Mask",l_gw:"Gateway",h_dns:"Empty DNS = gateway.",l_ntp:"Time server (NTP)",o_metas:"METAS (Switzerland)",o_poolch:"Pool: Switzerland",o_pooleu:"Pool: Europe",o_pool:"Pool: global",o_custom:"Custom…",o_ntpoff:"Off (time from Icinga only)",l_ntpc:"NTP server (name or IP)",ph_siren:"Siren sounding: ",ph_pause:"Pause — next reminder at ",ph_in:"in ",ph_muted:"Muted outside business hours — siren from ",ph_muted0:"Muted outside business hours",ph_next:"Next check in ",src_ntp:"Time: NTP ",src_icinga:"Time from Icinga (Date header)",src_none:"Time not known yet",synced:", synced ",ago:" ago",now:"just now"},
 pl:{t_dash:"Pulpit",t_set:"Ustawienia",t_sys:"System",c_status:"Stan",c_link:"Połączenie",c_time:"Czas urządzenia",c_test:"Test syreny",b_toggle:"Przełącz syrenę",b_end:"Zakończ test",h_test:"Wstrzymuje automatykę na 60 s.",c_icinga:"Icinga",m_simple:"Prosty",m_adv:"Więcej opcji",l_base:"Adres serwera",h_base:"Adres Icinga Web. Krytyczne usługi i niedostępne hosty są sprawdzane automatycznie.",l_svc:"URL usług (critical)",l_host:"URL hostów (down)",l_cust:"Własny URL (opcjonalny)",h_cust:"Lista z Icinga DB Web (JSON). Każdy wynik włącza syrenę. Błąd tutaj to tylko ostrzeżenie.",l_auth:"Wymaga logowania",h_auth:"Odznacz dla dostępu kioskowego / anonimowego do Icinga Web.",l_user:"Użytkownik",l_pass:"Hasło",c_wifi:"WiFi",l_eth:"Ethernet (W5500)",o_eauto:"Auto (użyj, jeśli wykryty)",o_eoff:"Wyłączony (wymuś WiFi)",c_timing:"Czasy alarmu",l_poll:"Sprawdzanie (s)",l_rchk:"Szybki recheck (s)",l_thr:"Próg potwierdzeń (z rzędu)",l_init:"Alarm (s)",l_rdur:"Przypomnienie (s)",l_rint:"Przypomnienie co (min)",c_sched:"Godziny pracy",l_tz:"Strefa czasowa",l_bh:"Syrena tylko w harmonogramie",h_bh:"Alerty są zawsze widoczne; poza tymi godzinami milczy tylko syrena.",c_dev:"Urządzenie",d_ver:"Firmware",d_up:"Czas pracy",d_heap:"Wolna pamięć",c_admin:"Logowanie do panelu",h_admin:"Aby zmienić login, wypełnij oba pola.",l_fing:"Odcisk TLS (SHA1, zarezerwowane)",c_lang:"Język",b_save:"Zapisz i uruchom ponownie",
-s_ok:"System OK",s_confirming:"Potwierdzanie",s_alarm:"ALARM KRYTYCZNY",s_alarm_muted:"Alarm (syrena wyciszona)",s_unreachable:"Icinga niedostępna",s_manual:"Test ręczny",k_ethernet:"Ethernet",k_wifi:"WiFi",k_ap:"AP konfiguracyjny",unch:"(bez zmian)",blk:"Blok",from:"Od",to:"Do",days:["Pn","Wt","Śr","Cz","Pt","So","Nd"],relon:"Przekaźnik syreny: WŁ",reloff:"Przekaźnik syreny: wył",nck:"Następne sprawdzenie Icingi: ",sched:"Syrena: ",s247:"24/7",sschd:"wg harmonogramu",cerr:"Błąd własnego URL: ",saving:"Zapisywanie…",restarting:"Restart… czekam na urządzenie",expired:"Sesja wygasła — odśwież stronę",shield:"moduł",noshield:"brak modułu",up:"link aktywny",down:"brak linku",err:"Błąd: ",c_err:"Błędy Icingi (najnowsze na górze)",s_nocontact:"Brak kontaktu z urządzeniem",cfgfail:"Nie udało się wczytać ustawień — ponawiam…"}};
-let L=T.en,cfg=null,poll=null,last=null,fails=0;
+s_ok:"System OK",s_confirming:"Potwierdzanie",s_alarm:"ALARM KRYTYCZNY",s_alarm_muted:"Alarm (syrena wyciszona)",s_unreachable:"Icinga niedostępna",s_manual:"Test ręczny",k_ethernet:"Ethernet",k_wifi:"WiFi",k_ap:"AP konfiguracyjny",unch:"(bez zmian)",blk:"Blok",from:"Od",to:"Do",days:["Pn","Wt","Śr","Cz","Pt","So","Nd"],relon:"Przekaźnik syreny: WŁ",reloff:"Przekaźnik syreny: wył",nck:"Następne sprawdzenie Icingi: ",sched:"Syrena: ",s247:"24/7",sschd:"wg harmonogramu",cerr:"Błąd własnego URL: ",saving:"Zapisywanie…",restarting:"Restart… czekam na urządzenie",expired:"Sesja wygasła — odśwież stronę",shield:"moduł",noshield:"brak modułu",up:"link aktywny",down:"brak linku",err:"Błąd: ",c_err:"Błędy Icingi (najnowsze na górze)",s_nocontact:"Brak kontaktu z urządzeniem",cfgfail:"Nie udało się wczytać ustawień — ponawiam…",o_static:"Statyczny",l_ipm:"Adres IP",l_mask:"Maska",l_gw:"Brama",h_dns:"Puste DNS = brama.",l_ntp:"Serwer czasu (NTP)",o_metas:"METAS (Szwajcaria)",o_poolch:"Pula: Szwajcaria",o_pooleu:"Pula: Europa",o_pool:"Pula: globalna",o_custom:"Własny…",o_ntpoff:"Wyłączony (czas tylko z Icingi)",l_ntpc:"Serwer NTP (nazwa lub IP)",ph_siren:"Syrena wyje: jeszcze ",ph_pause:"Przerwa — kolejne przypomnienie o ",ph_in:"za ",ph_muted:"Wyciszone poza godzinami pracy — syrena od ",ph_muted0:"Wyciszone poza godzinami pracy",ph_next:"Następne sprawdzenie za ",src_ntp:"Czas: NTP ",src_icinga:"Czas z Icingi (nagłówek Date)",src_none:"Czas jeszcze nieznany",synced:", synchronizacja ",ago:" temu",now:"przed chwilą"}};
+let L=T.en,cfg=null,poll=null,last=null,fails=0,pe=0,pp=0;
 const $=id=>document.getElementById(id),F=$("f");
 const set=(id,v)=>{$(id).textContent=v==null?"":String(v)};
 const tr=()=>{document.documentElement.lang=$("lang").value;document.querySelectorAll("[data-i]").forEach(e=>{const v=L[e.dataset.i];if(v!=null)e.textContent=v});ph();if(cfg)blocks(readBlocks());if(last)show(last)}
@@ -1505,28 +1980,36 @@ const mode=()=>{const a=F.imode.value=="1";$("simple").classList.toggle("hide",a
 const der=()=>{if(!cfg||F.imode.value!="0")return;const b=F.ibase.value.trim().replace(/\/+$/,"");F.iurl_s.value=b?b+cfg.sfx_s:"";F.iurl_h.value=b?b+cfg.sfx_h:""};
 F.ibase.oninput=der;
 F.querySelectorAll("[name=imode]").forEach(r=>r.onchange=()=>{der();mode()});$("iauth").onchange=mode;
+const NTPS=["ntp.metas.ch","ch.pool.ntp.org","europe.pool.ntp.org","pool.ntp.org"];
+const net=()=>{$("wsf").classList.toggle("hide",F.wst.value!="1");$("esf").classList.toggle("hide",F.est.value!="1");$("ntpcw").classList.toggle("hide",F.ntps.value!="custom")};
+F.wst.onchange=F.est.onchange=F.ntps.onchange=net;
 $("lang").onchange=()=>{L=T[$("lang").value]||T.en;tr()};
 const el=(tag,attrs,text)=>{const e=document.createElement(tag);for(const k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e}
 const readBlocks=()=>{const r=[];for(let i=0;i<4;i++){let d=0;for(let j=0;j<7;j++){const c=F["b"+i+"d"+j];if(c&&c.checked)d|=1<<j}r.push({days:d,s:+(F["bs"+i]||{}).value||0,e:+(F["be"+i]||{}).value||0})}return r}
 const blocks=(bl)=>{const box=$("blocks");box.replaceChildren();bl.forEach((b,i)=>{const w=el("div",{class:"blk"});w.append(el("div",{class:"hint"},L.blk+" "+(i+1)));const ds=el("div",{class:"days"});L.days.forEach((n,j)=>{const lb=el("label");const c=el("input",{type:"checkbox",name:"b"+i+"d"+j,value:"1"});c.checked=!!(b.days&(1<<j));lb.append(c,el("span",{},n));ds.append(lb)});w.append(ds);const row=el("div",{class:"row"});[["bs",L.from,b.s],["be",L.to,b.e]].forEach(([k,t,v])=>{const d=el("div");d.append(el("label",{},t+" (0-23)"));const n=el("input",{type:"number",name:k+i,min:"0",max:"23"});n.value=v;d.append(n);row.append(d)});w.append(row);box.append(w)})}
-const fill=(c)=>{cfg=c;["ssid","ibase","iurl_s","iurl_h","iurl_c","iuser","wu","fing","poll","rchk","thr","init","rint","rdur"].forEach(k=>{F[k].value=c[k]==null?"":c[k]});F.ethdis.value=c.ethdis?"1":"0";F.querySelector("[name=imode][value='"+(c.imode?1:0)+"']").checked=true;$("iauth").checked=!!c.iauth;$("bh").checked=!!c.bh_en;const z=$("tzn");z.replaceChildren();c.tz_list.forEach(n=>{const o=el("option",{value:n},n);if(n==c.tzn)o.selected=true;z.append(o)});$("lang").value=c.lang=="pl"?"pl":"en";L=T[$("lang").value];blocks(c.blocks);der();mode();tr()}
+const fill=(c)=>{cfg=c;["ssid","ibase","iurl_s","iurl_h","iurl_c","iuser","wu","fing","poll","rchk","thr","init","rint","rdur","wip","wmask","wgw","wdns","eip","emask","egw","edns"].forEach(k=>{F[k].value=c[k]==null?"":c[k]});F.ethdis.value=c.ethdis?"1":"0";F.wst.value=c.wst?"1":"0";F.est.value=c.est?"1":"0";const n=c.ntp||"";if(n===""||NTPS.includes(n))F.ntps.value=n;else{F.ntps.value="custom";F.ntpc.value=n}net();F.querySelector("[name=imode][value='"+(c.imode?1:0)+"']").checked=true;$("iauth").checked=!!c.iauth;$("bh").checked=!!c.bh_en;const z=$("tzn");z.replaceChildren();c.tz_list.forEach(n=>{const o=el("option",{value:n},n);if(n==c.tzn)o.selected=true;z.append(o)});$("lang").value=c.lang=="pl"?"pl":"en";L=T[$("lang").value];blocks(c.blocks);der();mode();tr()}
 const CLS={ok:"s-ok",confirming:"s-warn",alarm:"s-err",alarm_muted:"s-warn",unreachable:"s-warn",manual:"s-warn"};
 const DOT={ok:"var(--ok)",confirming:"var(--warn)",alarm:"var(--err)",alarm_muted:"var(--warn)",unreachable:"var(--warn)",manual:"var(--warn)"};
 const show=(s)=>{last=s;const h=$("hero");h.className="card hero "+(CLS[s.state]||"");set("st",L["s_"+s.state]||s.state);set("hstate",L["s_"+s.state]||s.state);$("hdot").style.background=DOT[s.state]||"";
 set("obj",s.object&&s.object!="None"?s.object:"");const cf=s.state=="confirming";$("cbar").classList.toggle("hide",!cf);$("cfill").style.width=cf?Math.min(100,100*s.confirm/s.threshold)+"%":"0";if(cf)set("obj",s.confirm+"/"+s.threshold+"  "+s.object);
 $("cerr").classList.toggle("hide",!s.custom_error);set("cerr",s.custom_error?L.cerr+s.custom_error:"");
 set("lk",L["k_"+s.link]||s.link);set("ip",s.ip);set("info",s.info);set("tm",s.time);set("tzs",s.tz+" · "+L.sched+(s.schedule=="24/7"?L.s247:L.sschd));set("nck",s.next_check?L.nck+s.next_check:"");
+const ag=s.time_age<0?"":s.time_age<90?L.synced+L.now:L.synced+(s.time_age<5400?Math.round(s.time_age/60)+" min":Math.round(s.time_age/3600)+" h")+L.ago;set("tsrc",s.time_src=="ntp"?L.src_ntp+s.time_host+ag:s.time_src=="icinga"?L.src_icinga:L.src_none);cd();
 set("rel",s.relay1?L.relon:L.reloff);$("te").classList.toggle("hide",!s.manual);
 const ev=s.errors||[];$("errc").classList.toggle("hide",!ev.length);$("errl").replaceChildren(...ev.map(e=>{const d=el("div",{class:"er"});d.append(el("b",{},e.when+" · "+e.type+" · "+e.what+(e.count>1?"  ×"+e.count:"")),el("div",{class:"sub"},e.url));if(e.detail)d.append(el("code",{},e.detail));return d}));
 set("ver",s.version);set("up",s.uptime);set("ip2",s.ip);set("rssi",s.rssi?s.rssi+" dBm":"–");set("heap",Math.round(s.heap/1024)+" KB");set("eth",(s.eth_present?L.shield:L.noshield)+(s.eth_present?" · "+(s.eth_link?L.up:L.down):""))}
+const dur=(s)=>s<60?s+" s":s<3600?Math.floor(s/60)+":"+String(s%60).padStart(2,"0"):Math.floor(s/3600)+" h "+String(Math.floor(s%3600/60)).padStart(2,"0")+" min";
+const at=(t)=>{const d=new Date(t);return(t-Date.now()>86400000?L.days[(d.getDay()+6)%7]+" ":"")+String(d.getHours()).padStart(2,"0")+":"+String(d.getMinutes()).padStart(2,"0")};
+const cd=()=>{const s=last;if(!s)return set("phase","");const lf=Math.max(0,Math.round((pe-Date.now())/1000));let t="";if(s.phase=="siren")t=L.ph_siren+dur(lf);else if(s.phase=="pause")t=L.ph_pause+at(pe)+" ("+L.ph_in+dur(lf)+")";else if(s.phase=="muted")t=s.phase_left<0?L.ph_muted0:L.ph_muted+at(pe)+" ("+L.ph_in+dur(lf)+")";else if(s.state=="confirming")t=L.ph_next+dur(Math.max(0,Math.round((pp-Date.now())/1000)));set("phase",t)};
+setInterval(cd,1000);
 const getJ=async(u)=>{const r=await fetch(u,{cache:"no-store"});if(r.status==401){const e=new Error("401");e.auth=1;throw e}if(!r.ok)throw new Error("HTTP "+r.status);return r.json()}
 const expired=()=>{clearInterval(poll);poll=null;over(L.expired)}
 const over=(t)=>{const o=$("ov");o.textContent=t;o.classList.toggle("hide",!t)}
-const nocontact=()=>{$("hero").className="card hero";set("st",L.s_nocontact);set("hstate",L.s_nocontact);$("hdot").style.background="var(--muted)";set("obj","");$("cbar").classList.add("hide")};
-const tick=async()=>{try{show(await getJ("/api/status"));fails=0}catch(e){if(e.auth)return expired();if(++fails>=3)nocontact()}}
+const nocontact=()=>{last=null;set("phase","");$("hero").className="card hero";set("st",L.s_nocontact);set("hstate",L.s_nocontact);$("hdot").style.background="var(--muted)";set("obj","");$("cbar").classList.add("hide")};
+const tick=async()=>{try{const s=await getJ("/api/status");pe=Date.now()+s.phase_left*1000;pp=Date.now()+s.next_poll*1000;show(s);fails=0}catch(e){if(e.auth)return expired();if(++fails>=3)nocontact()}}
 const rel=async(r)=>{try{const x=await fetch("/toggle?r="+r,{method:"POST"});if(x.status==401)return expired();tick()}catch(e){}}
 $("tg").onclick=()=>rel(1);$("te").onclick=()=>rel(0);
-F.onsubmit=async ev=>{ev.preventDefault();if(!cfg)return;set("msg",L.saving);try{const r=await fetch("/save",{method:"POST",body:new URLSearchParams(new FormData(F))});if(r.status==401)return expired();if(!r.ok)throw new Error("HTTP "+r.status)}catch(e){set("msg",L.err+e.message);return}
+F.onsubmit=async ev=>{ev.preventDefault();if(!cfg)return;set("msg",L.saving);try{const r=await fetch("/save",{method:"POST",body:new URLSearchParams(new FormData(F))});if(r.status==401)return expired();if(!r.ok){let m="HTTP "+r.status;try{m=(await r.json()).error||m}catch(x){}throw new Error(m)}}catch(e){set("msg",L.err+e.message);return}
 clearInterval(poll);poll=null;over(L.restarting);await new Promise(r=>setTimeout(r,4000));
 const w=setInterval(async()=>{try{const r=await fetch("/api/status",{cache:"no-store"});if(r.status==401){clearInterval(w);over(L.expired)}else if(r.ok){clearInterval(w);location.reload()}}catch(e){}},2000)};
 const load=async()=>{try{fill(await getJ("/api/config"));$("cfgerr").classList.add("hide");const on=document.querySelector("nav button.on");if(on)tab(on.dataset.t)}catch(e){if(e.auth)return expired();set("cfgerr",L.cfgfail);$("cfgerr").classList.remove("hide");setTimeout(load,3000)}};
@@ -1582,6 +2065,13 @@ void loadSettings() {
   init_alarm_duration_ms = preferences.getULong("init", init_alarm_duration_ms);
   reminder_interval_ms = preferences.getULong("rint", reminder_interval_ms);
   reminder_duration_ms = preferences.getULong("rdur", reminder_duration_ms);
+  wifi_static = preferences.getInt("wst", 0) == 1;
+  wifi_ip = preferences.getString("wip", ""); wifi_mask = preferences.getString("wmask", "");
+  wifi_gw = preferences.getString("wgw", ""); wifi_dns = preferences.getString("wdns", "");
+  eth_static = preferences.getInt("est", 0) == 1;
+  eth_ip = preferences.getString("eip", ""); eth_mask = preferences.getString("emask", "");
+  eth_gw = preferences.getString("egw", ""); eth_dns = preferences.getString("edns", "");
+  ntp_server = preferences.getString("ntp", "pool.ntp.org");
 
 }
 

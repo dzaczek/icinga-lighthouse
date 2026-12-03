@@ -38,7 +38,9 @@ public:
         size_t e = find_last_not_of(" \t\r\n");
         assign(substr(b, e - b + 1));
     }
-    int toInt() { return empty() ? 0 : std::stoi(*this); }
+    int toInt() { try { return empty() ? 0 : std::stoi(*this); } catch (...) { return 0; } }
+    int indexOf(char c, unsigned int from = 0) const { size_t p = find(c, from); return p == npos ? -1 : (int)p; }
+    int indexOf(const char* t, unsigned int from = 0) const { size_t p = find(t, from); return p == npos ? -1 : (int)p; }
     bool startsWith(const char* p) const { return rfind(p, 0) == 0; }
     bool startsWith(const std::string& p) const { return rfind(p, 0) == 0; }
     bool endsWith(const char* p) const { std::string q(p); return size() >= q.size() && compare(size() - q.size(), q.size(), q) == 0; }
@@ -140,9 +142,14 @@ inline void delay(unsigned long ms) {
 class SerialMock {
 public:
     void begin(int baud) { std::cout << "[Serial] Begin " << baud << std::endl; }
-    void println(const String& s) { std::cout << "[Serial] " << s << std::endl; }
-    void println(int i) { std::cout << "[Serial] " << i << std::endl; }
-    void print(const String& s) { std::cout << s; }
+    std::string out, in;          // tests: captured output / queued keyboard input
+    void println(const String& s) { out += std::string(s) + "\r\n"; std::cout << "[Serial] " << s << std::endl; }
+    void println(int i) { out += std::to_string(i) + "\r\n"; std::cout << "[Serial] " << i << std::endl; }
+    void print(const String& s) { out += s; std::cout << s; }
+    void print(const char* s) { out += s; std::cout << s; }
+    void print(char c) { out += c; std::cout << c; }
+    int available() { return (int)in.size(); }
+    int read() { if (in.empty()) return -1; int c = (unsigned char)in[0]; in.erase(0, 1); return c; }
 };
 static SerialMock Serial;
 
@@ -201,6 +208,7 @@ public:
     unsigned long getULong(const char* key, unsigned long def) { return store.count(key) ? std::stoul(store[key]) : def; }
     void putInt(const char* key, int val) { store[key] = std::to_string(val); }
     int getInt(const char* key, int def) { return store.count(key) ? std::stoi(store[key]) : def; }
+    bool clear() { store.clear(); return true; }
 };
 
 // Mock WebServer (real HTTP server via cpp-httplib)
@@ -316,6 +324,9 @@ private:
     };
 
     void dispatch(const httplib::Request& req, httplib::Response& res, void (*fn)()) {
+        // One request at a time, like the ESP32's synchronous WebServer
+        // (current_req_ is shared; concurrent handlers would read each other's auth).
+        std::lock_guard<std::mutex> one(dispatch_mu_);
         current_req_ = &req;
         {
             std::lock_guard<std::mutex> lock(mu_);
@@ -365,6 +376,7 @@ private:
     std::vector<Route> routes_;
 
     std::mutex mu_;
+    std::mutex dispatch_mu_;
     int resp_status_ = 200;
     std::string resp_type_ = "text/plain";
     std::string resp_body_;
