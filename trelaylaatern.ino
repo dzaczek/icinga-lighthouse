@@ -34,6 +34,8 @@
   #include <SPI.h>
   #include "soc/soc.h"
   #include "soc/rtc_cntl_reg.h"
+  #include <esp_task_wdt.h>
+  #include <esp_timer.h>
   
   // Configuration for Real ESP32
   // ... (Wokwi or Physical)
@@ -133,6 +135,7 @@ bool manual_override_active = false;
 String last_connection_status = "STARTUP";
 String last_icinga_object_name = "None";
 bool icinga_reachable = false;
+bool query_failed = false;         // last queryIcingaEndpoint() hit a transport/HTTP/JSON error
 bool is_alarm_active = false;
 bool is_network_error = false;
 bool wifi_connected_mode = false;
@@ -215,6 +218,7 @@ void captureHttpDate(String d);
 bool alertsAllowedNow();
 String localTimeStr();
 void updateRelayLogic();
+unsigned long effectiveWatchdogMs();
 void ensureWiFiConnection();
 void updateStatusLED();
 String getUptimeStr();
@@ -272,9 +276,19 @@ void setup() {
   server.on("/api/config", handleApiConfig);
   server.begin();
   last_successful_data_time = millis(); 
+
+#ifndef LINUX_SIM
+  // Hardware task watchdog: reboot if loop() hangs. 90 s is above the longest
+  // blocking path (two queries x (5 s TLS handshake + 4 s + 4 s timeouts)).
+  esp_task_wdt_init(90, true);
+  esp_task_wdt_add(NULL);
+#endif
 }
 
 void loop() {
+#ifndef LINUX_SIM
+  esp_task_wdt_reset();
+#endif
   server.handleClient();
   unsigned long current_millis = millis();
   updateStatusLED();
@@ -301,15 +315,22 @@ void loop() {
   // Try to (re)connect WiFi whenever it's configured and Ethernet isn't
   // already covering us. This runs regardless of ap_mode below, so the
   // device keeps attempting recovery on its own once the AP/router returns.
-  if (wifi_connected_mode && !eth_active) ensureWiFiConnection();
+  if (wifi_ssid != "" && !eth_active) ensureWiFiConnection();
 
   // Live link check, not the boot-time latch: wifi_connected_mode only says
   // WiFi *has* connected at some point, so use current WiFi.status() too --
   // otherwise a WiFi drop after a successful boot connection (e.g. in
   // Ethernet+WiFi hot-standby, once Ethernet also drops) would never raise
   // the recovery config AP again for the rest of the uptime.
-  bool wifi_up_now = wifi_connected_mode && (WiFi.status() == WL_CONNECTED);
+  bool wifi_up_now = (wifi_ssid != "") && (WiFi.status() == WL_CONNECTED);
   bool ap_mode = (!eth_active && !wifi_up_now);
+  static unsigned long link_up_since = 0;
+  if (ap_mode) link_up_since = 0;
+  else if (link_up_since == 0) link_up_since = current_millis | 1;
+  if (!ap_mode && config_ap_active && current_millis - link_up_since > 60000) {
+    WiFi.softAPdisconnect(true);
+    config_ap_active = false;
+  }
   if (!ap_mode) {
     if (networkUp()) {
        // Adaptive cadence: while a fresh problem is still being confirmed
@@ -339,7 +360,7 @@ void loop() {
   }
 
   // Soft Watchdog
-  if (millis() - last_successful_data_time > watchdog_timeout_ms) {
+  if (millis() - last_successful_data_time > effectiveWatchdogMs()) {
     if (!is_network_error) {
       is_network_error = true;
       last_connection_status = "Data Timeout";
@@ -362,16 +383,42 @@ void updateStatusLED() {
   }
 }
 
+// Confirmation bookkeeping for one poll. A failed query is NOT "no problem":
+// on error (and no problem seen) the count and alarm state are left alone, and
+// the data watchdog takes over if errors persist.
+void applyPollResult(bool problem, bool error) {
+  if (problem) {
+    if (alarm_confirm_count < confirm_threshold) alarm_confirm_count++;
+  } else if (!error) {
+    alarm_confirm_count = 0;
+    last_icinga_object_name = "None";
+    last_next_check = "";
+  }
+  is_alarm_active = (alarm_confirm_count >= confirm_threshold);
+}
+
 void checkIcinga() {
+#ifndef LINUX_SIM
+  esp_task_wdt_reset();
+#endif
+  bool any_error = false;
   bool service_alarm = queryIcingaEndpoint(icinga_url_svc, "Service");
+  any_error |= query_failed;
 
   bool host_alarm = false;
   if (!service_alarm && icinga_url_host.length() > 5) {
+#ifndef LINUX_SIM
+      esp_task_wdt_reset();
+#endif
       host_alarm = queryIcingaEndpoint(icinga_url_host, "Host");
+      any_error |= query_failed;
   }
 
   bool custom_alarm = false;
   if (!service_alarm && !host_alarm && icinga_mode == 1 && icinga_url_custom.length() > 5) {
+#ifndef LINUX_SIM
+      esp_task_wdt_reset();
+#endif
       custom_alarm = queryCustomEndpoint(icinga_url_custom);
   } else {
       custom_error = "";
@@ -379,16 +426,8 @@ void checkIcinga() {
 
   bool problem = service_alarm || host_alarm || custom_alarm;
 
-  if (problem) {
-    if (alarm_confirm_count < confirm_threshold) alarm_confirm_count++;
-  } else {
-    alarm_confirm_count = 0;
-    last_icinga_object_name = "None";
-    last_next_check = "";
-  }
-
   // The siren only arms once the problem has been confirmed N polls in a row.
-  is_alarm_active = (alarm_confirm_count >= confirm_threshold);
+  applyPollResult(problem, any_error);
 
   Serial.println("[checkIcinga] problem=" + String(problem ? 1 : 0) +
                  " confirm=" + String(alarm_confirm_count) + "/" + String(confirm_threshold) +
@@ -512,7 +551,7 @@ bool applyProblemJson(Stream& stream, String typeName) {
   DynamicJsonDocument doc(4096);
   DeserializationError error =
       deserializeJson(doc, stream, DeserializationOption::Filter(filter));
-  if (error) { last_connection_status = "JSON err (" + typeName + ")"; return false; }
+  if (error) { query_failed = true; last_connection_status = "JSON err (" + typeName + ")"; return false; }
 
   JsonArray arr = doc.as<JsonArray>();
   if (arr.isNull() || arr.size() == 0) return false;
@@ -531,7 +570,7 @@ bool applyProblemJson(Stream& stream, String typeName) {
 // HTTP GET over the W5500 (the WIZnet EthernetClient has its own TCP stack and
 // can't go through HTTPClient). http:// only — icingadb-web is plain HTTP.
 bool queryViaEthernet(String url, String typeName) {
-  if (!url.startsWith("http://")) { last_connection_status = "ETH needs http"; return false; }
+  if (!url.startsWith("http://")) { query_failed = true; last_connection_status = "ETH needs http"; return false; }
   String rest = url.substring(7);
   int slash = rest.indexOf('/');
   String hostport = (slash < 0) ? rest : rest.substring(0, slash);
@@ -543,7 +582,7 @@ bool queryViaEthernet(String url, String typeName) {
   EthernetClient client;
   client.setTimeout(4000);
   if (!client.connect(host.c_str(), port)) {
-    last_connection_status = "ETH conn fail"; icinga_reachable = false; return false;
+    last_connection_status = "ETH conn fail"; icinga_reachable = false; query_failed = true; return false;
   }
 
   client.print(String("GET ") + path + " HTTP/1.0\r\n");
@@ -571,12 +610,12 @@ bool queryViaEthernet(String url, String typeName) {
 
   if (headerTimeout) {
     last_connection_status = "ETH header timeout";
-    icinga_reachable = false; client.stop(); return false;
+    icinga_reachable = false; query_failed = true; client.stop(); return false;
   }
 
   if (code != 200) {
     last_connection_status = "ETH HTTP " + String(code);
-    icinga_reachable = false; client.stop(); return false;
+    icinga_reachable = false; query_failed = true; client.stop(); return false;
   }
   icinga_reachable = true; last_successful_data_time = millis();
   is_network_error = false; last_connection_status = "OK (200/eth)";
@@ -587,6 +626,7 @@ bool queryViaEthernet(String url, String typeName) {
 #endif
 
 bool queryIcingaEndpoint(String url, String typeName) {
+  query_failed = false;
   if (url == "") return false;
 
 #ifndef LINUX_SIM
@@ -599,7 +639,13 @@ bool queryIcingaEndpoint(String url, String typeName) {
   WiFiClientSecure secureClient;
   WiFiClient plainClient;
   WiFiClient* client;
-  if (https) { secureClient.setInsecure(); secureClient.setTimeout(5); client = &secureClient; }
+  if (https) {
+    secureClient.setInsecure(); secureClient.setTimeout(5);
+#ifndef LINUX_SIM
+    secureClient.setHandshakeTimeout(5);   // default is 120 s, which would stall loop()
+#endif
+    client = &secureClient;
+  }
   else       { client = &plainClient; }
 
   HTTPClient http;
@@ -608,7 +654,7 @@ bool queryIcingaEndpoint(String url, String typeName) {
 
   if (!http.begin(*client, url)) {
     last_connection_status = "Conn Fail (" + typeName + ")";
-    icinga_reachable = false;
+    icinga_reachable = false; query_failed = true;
     return false;
   }
   if (icinga_auth) http.setAuthorization(icinga_user.c_str(), icinga_pass.c_str());
@@ -628,7 +674,7 @@ bool queryIcingaEndpoint(String url, String typeName) {
     result = applyProblemJson(stream, typeName);
   } else {
     last_connection_status = "HTTP " + String(httpCode);
-    icinga_reachable = false;
+    icinga_reachable = false; query_failed = true;
   }
   http.end();
   return result;
@@ -699,6 +745,9 @@ void setupWiFi() {
     config_ap_active = false;
     last_connection_status = "WiFi Connected";
   } else {
+    // Keep STA running next to the AP so the loop can still reconnect once the
+    // router is back (e.g. after a power cut the router boots slower than us).
+    WiFi.mode(WIFI_AP_STA);
     WiFi.softAP("icinga-lighthouse-cfg", "admin123");
     wifi_connected_mode = false;
     config_ap_active = true;
@@ -773,6 +822,13 @@ String localIPStr() {
   return WiFi.localIP().toString();
 }
 
+// Data-timeout window: at least watchdog_timeout_ms, and long enough that a slow
+// poll interval doesn't flag a "Data Timeout" between two normal polls.
+unsigned long effectiveWatchdogMs() {
+  unsigned long w = 2 * poll_interval_ms + 30000;
+  return w > watchdog_timeout_ms ? w : watchdog_timeout_ms;
+}
+
 void updateRelayLogic() {
   if (manual_override_active) return; 
 
@@ -832,6 +888,11 @@ void updateRelayLogic() {
       }
       break;
   }
+
+  // Re-assert the siren level for the current state every loop, so a manual test
+  // (or anything else) that left the relay ON can't keep it on in IDLE/COOLDOWN.
+  bool want_on = (current_state == STATE_INITIAL_ALARM || current_state == STATE_REMINDER_ALARM);
+  if ((digitalRead(RELAY_1_PIN) == RELAY_ON) != want_on) digitalWrite(RELAY_1_PIN, want_on ? RELAY_ON : RELAY_OFF);
 }
 
 // Authenticates a request with brute-force protection. Returns true only when
@@ -906,11 +967,11 @@ void handleSave() {
   preferences.putString("fing", n_fing);
   
   long p_sec = server.arg("poll").toInt();
-  if(p_sec < 1) p_sec = 1;
+  p_sec = constrain(p_sec, 1L, 3600L);
   preferences.putULong("poll", (unsigned long)p_sec * 1000);
-  long rchk_sec = server.arg("rchk").toInt(); if (rchk_sec < 1) rchk_sec = 1;
+  long rchk_sec = constrain((long)server.arg("rchk").toInt(), 1L, 3600L);
   preferences.putULong("rchk", (unsigned long)rchk_sec * 1000);
-  int thr = server.arg("thr").toInt(); if (thr < 1) thr = 1;
+  int thr = constrain((int)server.arg("thr").toInt(), 1, 20);
   preferences.putInt("thr", thr);
   eth_disabled = (server.arg("ethdis").toInt() == 1);
   preferences.putInt("ethdis", eth_disabled ? 1 : 0);
@@ -929,9 +990,9 @@ void handleSave() {
     preferences.putInt((String("bs") + i).c_str(), bh_s[i]);
     preferences.putInt((String("be") + i).c_str(), bh_e[i]);
   }
-  long init_sec = server.arg("init").toInt(); if (init_sec < 1) init_sec = 1; preferences.putULong("init", (unsigned long)init_sec * 1000);
-  long rint_min = server.arg("rint").toInt(); if (rint_min < 1) rint_min = 1; preferences.putULong("rint", (unsigned long)rint_min * 60 * 1000);
-  long rdur_sec = server.arg("rdur").toInt(); if (rdur_sec < 1) rdur_sec = 1; preferences.putULong("rdur", (unsigned long)rdur_sec * 1000);
+  long init_sec = constrain((long)server.arg("init").toInt(), 1L, 3600L); preferences.putULong("init", (unsigned long)init_sec * 1000);
+  long rint_min = constrain((long)server.arg("rint").toInt(), 1L, 1440L); preferences.putULong("rint", (unsigned long)rint_min * 60 * 1000);
+  long rdur_sec = constrain((long)server.arg("rdur").toInt(), 1L, 3600L); preferences.putULong("rdur", (unsigned long)rdur_sec * 1000);
 
 
   server.send(200, "application/json", "{\"ok\":true}");
@@ -961,13 +1022,13 @@ void handleToggle() {
               ",\"manual\":" + String(manual_override_active ? "true" : "false") + "}");
 }
 
+// Nudge a reconnect at most every 30 s (association + DHCP can take >5 s, and a
+// disconnect() would abort an attempt that is still in progress).
 void ensureWiFiConnection() {
-  if (!wifi_connected_mode) return;
-  if (millis() - last_wifi_check_time > 5000) {
+  if (wifi_ssid == "") return;
+  if (millis() - last_wifi_check_time > 30000) {
     last_wifi_check_time = millis();
-    if (WiFi.status() != WL_CONNECTED) {
-      WiFi.disconnect(); WiFi.reconnect();
-    }
+    if (WiFi.status() != WL_CONNECTED) WiFi.reconnect();
   }
 }
 
@@ -1352,5 +1413,10 @@ void loadSettings() {
 }
 
 String getUptimeStr() {
-  return String((unsigned long)(millis() / 1000 / 60)) + " min";
+#ifdef LINUX_SIM
+  unsigned long mins = millis() / 1000 / 60;
+#else
+  unsigned long mins = (unsigned long)(esp_timer_get_time() / 60000000LL);   // 64-bit, no wrap
+#endif
+  return String(mins) + " min";
 }

@@ -98,6 +98,7 @@ typedef unsigned char byte;
 #define INPUT 0
 #define WL_CONNECTED 1
 #define WIFI_STA 1
+#define WIFI_AP_STA 3
 #define WIFI_POWER_11dBm 11
 #define HTTP_GET 0
 #define HTTP_POST 1 
@@ -177,6 +178,7 @@ public:
     }
     void reconnect() {}
     void softAP(const char* ssid, const char* pass) {}
+    void softAPdisconnect(bool w) {}
     String localIP() { return "127.0.0.1"; }
     int RSSI() { return -50; }
 };

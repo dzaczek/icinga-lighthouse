@@ -110,7 +110,43 @@ static void test_panel_page() {
   CHECK(page.find("innerHTML") == std::string::npos);   // data only via textContent / value
 }
 
+static void test_reliability() {
+  // manual_end_turns_relay_off
+  digitalWrite(RELAY_1_PIN, RELAY_ON);
+  manual_override_active = false; current_state = STATE_IDLE; is_alarm_active = false;
+  is_network_error = false; bh_enabled = false;
+  updateRelayLogic();
+  CHECK(digitalRead(RELAY_1_PIN) == RELAY_OFF);
+  // cooldown keeps the siren off even if something left it on
+  digitalWrite(RELAY_1_PIN, RELAY_ON);
+  current_state = STATE_COOLDOWN; is_alarm_active = true; state_start_time = millis();
+  updateRelayLogic();
+  CHECK(digitalRead(RELAY_1_PIN) == RELAY_OFF);
+  current_state = STATE_IDLE; is_alarm_active = false;
+
+  confirm_threshold = 3;
+  // error_keeps_alarm
+  alarm_confirm_count = 3; is_alarm_active = true;
+  applyPollResult(false, true);
+  CHECK(is_alarm_active && alarm_confirm_count == 3);
+  // clean_none_clears
+  applyPollResult(false, false);
+  CHECK(!is_alarm_active && alarm_confirm_count == 0);
+  // problem_counts
+  applyPollResult(true, false);
+  CHECK(alarm_confirm_count == 1 && !is_alarm_active);
+  applyPollResult(true, true);               // a problem seen wins over another endpoint's error
+  CHECK(alarm_confirm_count == 2);
+  alarm_confirm_count = 0;
+
+  // watchdog follows the poll interval
+  poll_interval_ms = 120000; CHECK(effectiveWatchdogMs() == 270000);
+  poll_interval_ms = 10000;  CHECK(effectiveWatchdogMs() == 60000);
+  poll_interval_ms = 30000;
+}
+
 int main() {
+  test_reliability();
   test_panel_page();
   test_json_api();
   test_time();
