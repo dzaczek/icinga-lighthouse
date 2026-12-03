@@ -148,6 +148,7 @@ static void test_reliability() {
 // Tiny local Icinga stand-in for end-to-end checkIcinga() tests.
 static httplib::Server g_icinga;
 static void start_fake_icinga() {
+  static bool started = false; if (started) return; started = true;
   auto date = [](httplib::Response& r) { r.set_header("Date", "Sat, 13 Jun 2026 07:30:00 GMT"); };
   g_icinga.Get("/ok",   [date](const httplib::Request&, httplib::Response& r) { date(r); r.set_content("[]", "application/json"); });
   g_icinga.Get("/prob", [date](const httplib::Request&, httplib::Response& r) { date(r); r.set_content("[{\"name\":\"x\",\"display_name\":\"X\"}]", "application/json"); });
@@ -236,7 +237,54 @@ static void test_hostname() {
   wifi_ssid = "";
 }
 
+static void test_error_log() {
+  start_fake_icinga();
+  clearErrorLog();
+  poll_setup(U("/404"), U("/ok"), ""); checkIcinga();
+  CHECK(err_count == 1);
+  CHECK(errAt(0).type == "Service");
+  CHECK(errAt(0).what == "HTTP 404");
+  CHECK(errAt(0).url == U("/404"));
+  CHECK(errAt(0).detail.find("nope") != std::string::npos);
+  CHECK(errAt(0).count == 1);
+  checkIcinga();                                   // same error again -> counted, not duplicated
+  CHECK(err_count == 1 && errAt(0).count == 2);
+  poll_setup(U("/bad"), U("/ok"), ""); checkIcinga();
+  CHECK(err_count == 2 && errAt(0).what.startsWith("Not JSON"));
+  CHECK(errAt(0).detail.find("login") != std::string::npos);
+  poll_setup("http://127.0.0.1:1/x", U("/ok"), ""); checkIcinga();
+  CHECK(errAt(0).what == "Connection error");
+  CHECK(errAt(0).detail == "connection refused");
+  poll_setup(U("/ok"), U("/ok"), "http://127.0.0.1:1/x"); checkIcinga();   // optional custom is logged too
+  CHECK(errAt(0).type == "Custom");
+  { DynamicJsonDocument d(8192); CHECK(!deserializeJson(d, statusJson()));
+    CHECK((int)d["errors"].size() == err_count);
+    CHECK(String((const char*)d["errors"][0]["type"]) == "Custom");
+    CHECK((int)d["errors"][3]["count"] == 2); }
+  for (int i = 0; i < 20; i++) { poll_setup(String("http://127.0.0.1:18080/404?") + String(i), U("/ok"), ""); checkIcinga(); }
+  CHECK(err_count == ERR_LOG_N);                   // bounded ring buffer
+  clearErrorLog(); icinga_mode = 0; icinga_url_custom = "";
+}
+
+static void test_simple_saves_derived_urls() {
+  // Simple mode fills "More options": the derived URLs are what gets stored.
+  preferences.store.clear();
+  server.test_args = { {"imode", "0"}, {"ibase", "http://ic:8080/"}, {"poll", "30"},
+                       {"iurl_s", "http://stale/s"}, {"iurl_h", "http://stale/h"} };
+  CHECK(saveSettingsFromArgs());
+  CHECK(preferences.getString("iurl_s", "") == simpleUrlSvc("http://ic:8080/"));
+  CHECK(preferences.getString("iurl_h", "") == simpleUrlHost("http://ic:8080/"));
+  // More options is manual: what the user typed is stored.
+  server.test_args = { {"imode", "1"}, {"poll", "30"}, {"iurl_s", "http://manual/s"}, {"iurl_h", "http://manual/h"}, {"iurl_c", "http://manual/c"} };
+  CHECK(saveSettingsFromArgs());
+  CHECK(preferences.getString("iurl_s", "") == "http://manual/s");
+  CHECK(preferences.getString("iurl_c", "") == "http://manual/c");
+  server.test_args.clear(); preferences.store.clear();
+}
+
 int main() {
+  test_error_log();
+  test_simple_saves_derived_urls();
   test_hostname();
   test_clean_poll();
   test_save_guard();

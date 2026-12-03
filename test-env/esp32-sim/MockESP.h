@@ -381,6 +381,7 @@ private:
 class Stream {
 public:
     virtual int read() = 0;
+    virtual int available() { return 0; }
     virtual ~Stream() {}
 };
 
@@ -389,6 +390,7 @@ class StringStream : public Stream {
     size_t pos = 0;
 public:
     StringStream(std::string s) : data(s) {}
+    int available() override { return (int)(data.size() - pos); }
     int read() override {
         if (pos < data.size()) return (unsigned char)data[pos++];
         return -1;
@@ -466,7 +468,7 @@ public:
 
             if(res != CURLE_OK) {
                 std::cout << "[HTTP] Error: " << curl_easy_strerror(res) << std::endl;
-                return 500;
+                return -1;   // like HTTPC_ERROR_CONNECTION_REFUSED on the ESP32
             }
 
             payload = readBuffer;
@@ -475,6 +477,8 @@ public:
         return 500;
     }
     
+    static String errorToString(int code) { return code == -1 ? String("connection refused") : String("error ") + String(code); }
+
     Stream& getStream() {
         if (stream) delete stream;
         stream = new StringStream(payload);
