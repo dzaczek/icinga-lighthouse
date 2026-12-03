@@ -102,6 +102,12 @@ String icinga_url_host = "http://192.168.1.100:8080/icingadb/hosts?host.state.so
 
 String icinga_user = "admin";   // Icinga Web login (not the icinga2 API user)
 String icinga_pass = "admin";
+// Icinga setup mode: 0 = simple (base URL, URLs derived), 1 = advanced (explicit URLs).
+int icinga_mode = 0;
+String icinga_base = "";          // simple mode, e.g. http://192.168.1.100:8080
+String icinga_url_custom = "";    // advanced mode: optional 3rd query (any element = problem)
+bool icinga_auth = true;          // false = kiosk/anonymous Icinga Web (no Authorization header)
+String custom_error = "";         // last custom-query failure ("" = OK / not run); warning only
 String web_user = "admin";
 String web_pass = "admin";
 String system_lang = "en";
@@ -227,6 +233,7 @@ void handleToggle();
 void checkIcinga();
 bool requireAuth();
 bool queryIcingaEndpoint(String url, String typeName);
+bool queryCustomEndpoint(String url);
 void captureHttpDate(String d);
 bool alertsAllowedNow();
 String localTimeStr();
@@ -267,6 +274,8 @@ void setup() {
     // Override settings for the Docker test-env AFTER loadSettings()
     // (Preferences are not persisted in the Linux mock). Point at icingadb-web.
     wifi_ssid = "DOCKER_NET";
+    icinga_mode = 1;
+    icinga_auth = true;
     wifi_pass = "";
     icinga_user = "admin";
     icinga_pass = "admin";
@@ -432,7 +441,14 @@ void checkIcinga() {
       host_alarm = queryIcingaEndpoint(icinga_url_host, "Host");
   }
 
-  bool problem = service_alarm || host_alarm;
+  bool custom_alarm = false;
+  if (!service_alarm && !host_alarm && icinga_mode == 1 && icinga_url_custom.length() > 5) {
+      custom_alarm = queryCustomEndpoint(icinga_url_custom);
+  } else {
+      custom_error = "";
+  }
+
+  bool problem = service_alarm || host_alarm || custom_alarm;
 
   if (problem) {
     if (alarm_confirm_count < confirm_threshold) alarm_confirm_count++;
@@ -603,7 +619,8 @@ bool queryViaEthernet(String url, String typeName) {
 
   client.print(String("GET ") + path + " HTTP/1.0\r\n");
   client.print("Host: " + host + "\r\n");
-  client.print("Authorization: Basic " + base64Encode(icinga_user + ":" + icinga_pass) + "\r\n");
+  if (icinga_auth)
+    client.print("Authorization: Basic " + base64Encode(icinga_user + ":" + icinga_pass) + "\r\n");
   client.print("Accept: application/json\r\n");
   client.print("Connection: close\r\n\r\n");
 
@@ -665,7 +682,7 @@ bool queryIcingaEndpoint(String url, String typeName) {
     icinga_reachable = false;
     return false;
   }
-  http.setAuthorization(icinga_user.c_str(), icinga_pass.c_str());
+  if (icinga_auth) http.setAuthorization(icinga_user.c_str(), icinga_pass.c_str());
   http.addHeader("Accept", "application/json");
   const char* dateHdr[] = { "Date" };
   http.collectHeaders(dateHdr, 1);
@@ -686,6 +703,45 @@ bool queryIcingaEndpoint(String url, String typeName) {
   }
   http.end();
   return result;
+}
+
+// The custom query is optional: its failure is only a warning (custom_error) and
+// never changes reachability / connection status, which come from svc + host.
+bool queryCustomEndpoint(String url) {
+  String st = last_connection_status;
+  bool reach = icinga_reachable, neterr = is_network_error;
+  unsigned long lsd = last_successful_data_time;
+  bool problem = queryIcingaEndpoint(url, "Custom");
+  bool ok = icinga_reachable && !last_connection_status.startsWith("JSON err");
+  custom_error = ok ? "" : last_connection_status;
+  last_connection_status = st; icinga_reachable = reach;
+  is_network_error = neterr; last_successful_data_time = lsd;
+  return problem;
+}
+
+// Simple mode: derive the Icinga DB Web problem-list URLs from a base URL.
+String trimBase(String base) {
+  base.trim();
+  while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
+  return base;
+}
+String simpleUrlSvc(String base) {
+  base = trimBase(base);
+  if (base == "") return "";
+  return base + "/icingadb/services?service.state.soft_state=2&service.state.is_acknowledged=n&service.state.in_downtime=n&service.state.is_flapping=n&limit=1";
+}
+String simpleUrlHost(String base) {
+  base = trimBase(base);
+  if (base == "") return "";
+  return base + "/icingadb/hosts?host.state.soft_state=1&host.state.is_acknowledged=n&host.state.in_downtime=n&host.state.is_flapping=n&limit=1";
+}
+
+// In simple mode, overwrite the in-RAM URLs (the stored advanced ones stay in NVS).
+void applyIcingaMode() {
+  if (icinga_mode == 0) {
+    icinga_url_svc = simpleUrlSvc(icinga_base);
+    icinga_url_host = simpleUrlHost(icinga_base);
+  }
 }
 
 void setupWiFi() {
@@ -892,8 +948,16 @@ void handleSave() {
   // Passwords: only overwrite when a new value is given, so a blank field
   // (we never pre-fill passwords into the HTML) keeps the stored one.
   if (new_pass.length() > 0) preferences.putString("wpass", new_pass);
-  preferences.putString("iurl_s", server.arg("iurl_s"));
-  preferences.putString("iurl_h", server.arg("iurl_h"));
+  int n_imode = server.arg("imode").toInt() == 1 ? 1 : 0;
+  preferences.putInt("imode", n_imode);
+  String n_ibase = server.arg("ibase"); n_ibase.trim();
+  preferences.putString("ibase", n_ibase);
+  preferences.putInt("iauth", server.arg("iauth") == "1" ? 1 : 0);
+  if (n_imode == 1) {               // simple-mode saves keep the stored advanced URLs
+    preferences.putString("iurl_s", server.arg("iurl_s"));
+    preferences.putString("iurl_h", server.arg("iurl_h"));
+    preferences.putString("iurl_c", server.arg("iurl_c"));
+  }
   preferences.putString("iuser", server.arg("iuser"));
   String n_ipass = server.arg("ipass"); n_ipass.trim();
   if (n_ipass.length() > 0) preferences.putString("ipass", n_ipass);
@@ -1075,8 +1139,12 @@ void handleRoot() {
 
   s = "<div class='group'><h3>" + txt.sec_api + "</h3>";
   s += "<small style='color:gray'>Icinga DB Web JSON API. Filters (is_acknowledged=n &amp; in_downtime=n &amp; is_flapping=n) keep muted problems out.</small>";
+  s += "<label>Mode:</label><select name='imode'><option value='0' " + String(icinga_mode == 0 ? "selected" : "") + ">Simple</option><option value='1' " + String(icinga_mode == 1 ? "selected" : "") + ">Advanced</option></select>";
+  s += "<label>Server address (simple):</label><input type='text' name='ibase' value='" + esc(icinga_base) + "'>";
+  s += "<label><input type='checkbox' style='width:auto' name='iauth' value='1' " + String(icinga_auth ? "checked" : "") + "> Requires login</label>";
   s += "<label>URL Services (Critical):</label><input type='text' name='iurl_s' value='" + esc(icinga_url_svc) + "'>";
   s += "<label>URL Hosts (Down):</label><input type='text' name='iurl_h' value='" + esc(icinga_url_host) + "'>";
+  s += "<label>URL Custom (advanced):</label><input type='text' name='iurl_c' value='" + esc(icinga_url_custom) + "'>";
   s += "<label>Web User:</label><input type='text' name='iuser' value='" + esc(icinga_user) + "'>";
   s += "<label>Web Pass:</label><input type='password' name='ipass' placeholder='(leave blank = unchanged)'>";
   s += "</div>";
@@ -1143,6 +1211,12 @@ void loadSettings() {
   icinga_url_host = preferences.getString("iurl_h", icinga_url_host);
   icinga_user = preferences.getString("iuser", icinga_user);
   icinga_pass = preferences.getString("ipass", icinga_pass);
+  // v5.3 devices have stored URLs but no imode -> keep them (advanced mode).
+  icinga_mode = preferences.getInt("imode", preferences.getString("iurl_s", "") != "" ? 1 : 0);
+  icinga_base = preferences.getString("ibase", "");
+  icinga_url_custom = preferences.getString("iurl_c", "");
+  icinga_auth = preferences.getInt("iauth", 1) == 1;
+  applyIcingaMode();
   
   // FIX: Actually load these
   web_user = preferences.getString("wu", web_user);

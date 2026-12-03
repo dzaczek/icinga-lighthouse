@@ -53,8 +53,29 @@ static void test_time() {
   preferences.store.clear();
 }
 
+static void test_icinga_modes() {
+  CHECK(simpleUrlSvc("http://h:8080") == "http://h:8080/icingadb/services?service.state.soft_state=2&service.state.is_acknowledged=n&service.state.in_downtime=n&service.state.is_flapping=n&limit=1");
+  CHECK(simpleUrlHost("http://h:8080") == "http://h:8080/icingadb/hosts?host.state.soft_state=1&host.state.is_acknowledged=n&host.state.in_downtime=n&host.state.is_flapping=n&limit=1");
+  // simple_url_trailing_slash
+  CHECK(simpleUrlHost("http://h:8080/icingaweb2/").startsWith("http://h:8080/icingaweb2/icingadb/hosts?"));
+  CHECK(simpleUrlSvc("") == "");
+  // fresh device -> simple, auth on
+  preferences.store.clear(); loadSettings(); CHECK(icinga_mode == 0 && icinga_auth == true);
+  // v5.3 upgrade -> advanced, URL kept
+  preferences.store.clear(); preferences.putString("iurl_s", "http://old/x"); loadSettings();
+  CHECK(icinga_mode == 1 && icinga_url_svc == "http://old/x");
+  // simple mode derives URLs, keeps stored advanced ones
+  preferences.store.clear(); preferences.putInt("imode", 0); preferences.putString("ibase", "http://ic:8080");
+  preferences.putString("iurl_s", "http://keep/me"); loadSettings();
+  CHECK(icinga_url_svc.startsWith("http://ic:8080/icingadb/services?"));
+  CHECK(preferences.getString("iurl_s", "") == "http://keep/me");
+  preferences.putInt("iauth", 0); loadSettings(); CHECK(icinga_auth == false);
+  preferences.store.clear();
+}
+
 int main() {
   test_time();
+  test_icinga_modes();
   if (g_fail) { printf("%d/%d CHECKS FAILED\n", g_fail, g_checks); return 1; }
   printf("ALL TESTS PASSED (%d checks)\n", g_checks);
   return 0;

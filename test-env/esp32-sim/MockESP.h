@@ -41,6 +41,7 @@ public:
     int toInt() { return empty() ? 0 : std::stoi(*this); }
     bool startsWith(const char* p) const { return rfind(p, 0) == 0; }
     bool startsWith(const std::string& p) const { return rfind(p, 0) == 0; }
+    bool endsWith(const char* p) const { std::string q(p); return size() >= q.size() && compare(size() - q.size(), q.size(), q) == 0; }
     // Arduino-style substring: [from, to) with to exclusive (vs std::substr len).
     ArduinoString substring(unsigned int from) const {
         return from <= size() ? ArduinoString(substr(from)) : ArduinoString();
