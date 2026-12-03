@@ -261,6 +261,12 @@ static void test_error_log() {
     CHECK((int)d["errors"].size() == err_count);
     CHECK(String((const char*)d["errors"][0]["type"]) == "Custom");
     CHECK((int)d["errors"][3]["count"] == 2); }
+  // alternating Service/Host errors are counted, not repeated
+  clearErrorLog();
+  for (int i = 0; i < 3; i++) { poll_setup(U("/404"), U("/404?h"), ""); checkIcinga(); }
+  CHECK(err_count == 2);
+  CHECK(errAt(0).type == "Host" && errAt(0).count == 3);
+  CHECK(errAt(1).type == "Service" && errAt(1).count == 3);
   for (int i = 0; i < 20; i++) { poll_setup(String("http://127.0.0.1:18080/404?") + String(i), U("/ok"), ""); checkIcinga(); }
   CHECK(err_count == ERR_LOG_N);                   // bounded ring buffer
   clearErrorLog(); icinga_mode = 0; icinga_url_custom = "";

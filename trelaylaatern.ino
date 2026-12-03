@@ -141,7 +141,7 @@ bool query_failed = false;         // last queryIcingaEndpoint() hit a transport
 String cur_query_url = "";         // URL of the query in progress (for the error log)
 
 // Recent Icinga query errors for the panel (ring buffer, newest at err_head).
-// A repeat of the newest error only bumps its count.
+// A repeat of a listed error only bumps its count (and moves it to the top).
 #define ERR_LOG_N 8
 struct ErrEntry { String when, type, what, url, detail; int count; };
 ErrEntry err_log[ERR_LOG_N];
@@ -774,13 +774,19 @@ const ErrEntry& errAt(int i) { return err_log[(err_head - i + ERR_LOG_N) % ERR_L
 
 void logIcingaError(const String& type, const String& what, const String& detail) {
   String when = time_valid ? localTimeStr() : ("uptime " + getUptimeStr());
-  if (err_count > 0) {
-    ErrEntry& n = err_log[err_head];
-    if (n.type == type && n.what == what && n.url == cur_query_url) {
-      n.count++; n.when = when; n.detail = detail; return;
+  // Same error already listed -> bump its count and move it to the top.
+  for (int i = 0; i < err_count; i++) {
+    ErrEntry& m = err_log[(err_head - i + ERR_LOG_N) % ERR_LOG_N];
+    if (m.type == type && m.what == what && m.url == cur_query_url) {
+      ErrEntry e = m;
+      e.count++; e.when = when; e.detail = detail;
+      for (int j = i; j > 0; j--)
+        err_log[(err_head - j + ERR_LOG_N) % ERR_LOG_N] = err_log[(err_head - j + 1 + ERR_LOG_N) % ERR_LOG_N];
+      err_log[err_head] = e;
+      return;
     }
-    err_head = (err_head + 1) % ERR_LOG_N;
   }
+  if (err_count > 0) err_head = (err_head + 1) % ERR_LOG_N;
   ErrEntry& e = err_log[err_head];
   e.when = when; e.type = type; e.what = what; e.url = cur_query_url; e.detail = detail; e.count = 1;
   if (err_count < ERR_LOG_N) err_count++;
