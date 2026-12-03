@@ -12,7 +12,9 @@ icinga-lighthouse turns a LilyGO T-Relay board into a physical alarm system for 
 ## 🌟 Key Features
 
   * **Dual Monitoring:** Checks the Icinga DB Web API for *Critical Services* AND *Down Hosts* — plus an optional **custom** Icinga DB Web query.
-  * **Simple setup:** enter just the Icinga Web server address; the problem URLs are built for you. *More options* lets you set each URL yourself.
+  * **Simple setup:** enter just the Icinga Web server address; the problem URLs are built for you (and shown pre-filled under *More options*, where you can edit each URL by hand).
+  * **Error log:** the dashboard lists the latest Icinga query errors (HTTP code / connection error / not JSON, the URL and the start of Icinga's reply); repeats are counted.
+  * **Finds itself on the network:** announces the DHCP hostname `lighthouse` and mDNS — open **http://lighthouse.local** (WiFi).
   * **Kiosk / anonymous Icinga:** untick *Requires login* to query Icinga Web without credentials.
   * **Noise-free by design:** Server-side filters (`is_acknowledged=n`, `in_downtime=n`, `is_flapping=n`) mean acknowledged / muted / flapping problems are ignored.
   * **Confirmation threshold:** A problem must be seen *N* polls in a row (default **3**, configurable) before the siren fires — debounces transient/false positives. While confirming, the device polls at a faster "recheck" cadence instead of waiting a full interval.
@@ -146,7 +148,7 @@ The onboard LED (GPIO 25) indicates the current health of the monitor:
 
 1.  Connect the device to power.
 2.  If not configured, connect to WiFi AP: `icinga-lighthouse-cfg` (Pass: `admin123`).
-3.  Open `http://192.168.4.1` (or the assigned IP if connected to your router).
+3.  Open `http://192.168.4.1` (or `http://lighthouse.local` / the assigned IP once it is on your WiFi).
 4.  Login (Default: `admin` / `admin`).
 
 ### API Setup
