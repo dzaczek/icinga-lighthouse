@@ -33,7 +33,10 @@ public:
     ArduinoString operator+(const ArduinoString& rhs) { return ArduinoString(std::string(*this) + std::string(rhs)); }
     
     void trim() {
-         // simplistic trim
+        size_t b = find_first_not_of(" \t\r\n");
+        if (b == std::string::npos) { clear(); return; }
+        size_t e = find_last_not_of(" \t\r\n");
+        assign(substr(b, e - b + 1));
     }
     int toInt() { return empty() ? 0 : std::stoi(*this); }
     bool startsWith(const char* p) const { return rfind(p, 0) == 0; }

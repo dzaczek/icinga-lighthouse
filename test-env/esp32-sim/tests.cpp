@@ -1,0 +1,61 @@
+// Host unit tests for pure firmware helpers. Build: make test
+#include "MockESP.h"
+#include "trelaylaatern.ino"
+
+static int g_fail = 0, g_checks = 0;
+#define CHECK(c) do { g_checks++; if (!(c)) { g_fail++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+
+static void test_time() {
+  // days / parse
+  CHECK(daysFromCivil(1970, 1, 1) == 0);
+  CHECK(daysFromCivil(2000, 3, 1) == 11017);
+  time_t e = 0;
+  CHECK(parseHttpDate("Sat, 13 Jun 2026 07:30:00 GMT", e) && e == 1781335800);
+  CHECK(parseHttpDate("Date: Sat, 13 Jun 2026 07:30:00 GMT", e) && e == 1781335800);
+  CHECK(!parseHttpDate("garbage", e));
+
+  // tz table
+  CHECK(String(tzPosixFor("Europe/Warsaw")) == "CET-1CEST,M3.5.0,M10.5.0/3");
+  CHECK(String(tzPosixFor("nope")) == "UTC0");
+  CHECK(tzNameForOffset(0) == "UTC");
+  CHECK(tzNameForOffset(2) == "UTC+2");
+  CHECK(tzNameForOffset(-5) == "UTC-5");
+  for (int h = -12; h <= 14; h++) CHECK(String(tzPosixFor(tzNameForOffset(h))) != "UTC0" || h == 0);
+
+  // DST: Warsaw summer = UTC+2, winter = UTC+1
+  tz_name = "Europe/Warsaw"; applyTimeZone();
+  sync_millis = 1000; sync_epoch = 1781335800; time_valid = true;
+  struct tm lt;
+  CHECK(localTm(lt));
+  CHECK(epochAt(1000) == 1781335800);
+  time_t t = 1781335800; localtime_r(&t, &lt); CHECK(lt.tm_hour == 9);
+  t = 1797150600; /* 13 Dec 2026 08:30Z */ localtime_r(&t, &lt); CHECK(lt.tm_hour == 9);
+
+  // epoch_survives_millis_wrap
+  sync_millis = 0xFFFFF000UL; sync_epoch = 1000;
+  CHECK(epochAt(0x00001000UL) == 1000 + 8);
+
+  // schedule: block0 Mon-Fri 6-18
+  bh_enabled = true; bh_days[0] = 0x1F; bh_s[0] = 6; bh_e[0] = 18;
+  struct tm m = {}; m.tm_wday = 1; m.tm_hour = 7; CHECK(scheduleAllows(m));
+  m.tm_wday = 6; CHECK(!scheduleAllows(m));            // Saturday
+  m.tm_wday = 1; m.tm_hour = 18; CHECK(!scheduleAllows(m));
+
+  // schedule_fails_open_without_time
+  time_valid = false; CHECK(alertsAllowedNow());
+  bh_enabled = false;
+
+  // migration
+  preferences.store.clear(); preferences.putInt("tz", 2); loadSettings(); CHECK(tz_name == "UTC+2");
+  preferences.store.clear(); loadSettings(); CHECK(tz_name == "UTC");
+  preferences.store.clear(); preferences.putString("tzn", "Europe/Warsaw"); preferences.putInt("tz", 5);
+  loadSettings(); CHECK(tz_name == "Europe/Warsaw");
+  preferences.store.clear();
+}
+
+int main() {
+  test_time();
+  if (g_fail) { printf("%d/%d CHECKS FAILED\n", g_fail, g_checks); return 1; }
+  printf("ALL TESTS PASSED (%d checks)\n", g_checks);
+  return 0;
+}

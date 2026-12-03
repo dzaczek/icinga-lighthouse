@@ -131,7 +131,7 @@ int confirm_threshold = 3;
 // [start, end) hour window. The siren fires if ANY block matches now.
 #define BH_BLOCKS 4
 bool bh_enabled = false;          // restrict siren to the schedule
-int  tz_offset  = 0;              // hours added to UTC for local time (e.g. +2)
+String tz_name  = "UTC";         // time zone name from TZ_TABLE (DST handled via POSIX TZ)
 int  bh_days[BH_BLOCKS] = { 0x1F, 0, 0, 0 };   // default block 1: Mon-Fri
 int  bh_s[BH_BLOCKS]    = { 6,  0, 0, 0 };      // start hour (inclusive)
 int  bh_e[BH_BLOCKS]    = { 18, 0, 0, 0 };      // end hour (exclusive)
@@ -168,11 +168,47 @@ const unsigned long AUTH_LOCKOUT_MS = 60000;   // lock 60s after AUTH_MAX_FAILS 
 int auth_fail_count = 0;
 unsigned long auth_lock_until = 0;             // millis deadline; 0 = not locked
 
-// Current time, parsed from the HTTP "Date" header (UTC).
+// Clock: UTC epoch synced from the HTTP "Date" header of Icinga's replies, then
+// advanced with millis() between polls. Local time via POSIX TZ (setenv/tzset).
 bool time_valid = false;
-int cur_utc_hour = 0;
-int cur_utc_min = 0;
-int cur_wday = 0;                  // 0=Sun .. 6=Sat (UTC)
+time_t sync_epoch = 0;             // UTC epoch at the last sync
+unsigned long sync_millis = 0;     // millis() at the last sync
+
+struct TzEntry { const char* name; const char* posix; };
+const TzEntry TZ_TABLE[] = {
+  { "UTC", "UTC0" },
+  { "Europe/Warsaw", "CET-1CEST,M3.5.0,M10.5.0/3" },
+  { "Europe/Berlin", "CET-1CEST,M3.5.0,M10.5.0/3" },
+  { "Europe/London", "GMT0BST,M3.5.0/1,M10.5.0" },
+  { "Europe/Lisbon", "WET0WEST,M3.5.0/1,M10.5.0" },
+  { "Europe/Helsinki", "EET-2EEST,M3.5.0/3,M10.5.0/4" },
+  { "Europe/Athens", "EET-2EEST,M3.5.0/3,M10.5.0/4" },
+  { "Europe/Kyiv", "EET-2EEST,M3.5.0/3,M10.5.0/4" },
+  { "Europe/Moscow", "MSK-3" },
+  { "Europe/Istanbul", "<+03>-3" },
+  { "America/New_York", "EST5EDT,M3.2.0,M11.1.0" },
+  { "America/Chicago", "CST6CDT,M3.2.0,M11.1.0" },
+  { "America/Denver", "MST7MDT,M3.2.0,M11.1.0" },
+  { "America/Los_Angeles", "PST8PDT,M3.2.0,M11.1.0" },
+  { "America/Sao_Paulo", "<-03>3" },
+  { "Asia/Dubai", "<+04>-4" },
+  { "Asia/Kolkata", "IST-5:30" },
+  { "Asia/Bangkok", "<+07>-7" },
+  { "Asia/Shanghai", "CST-8" },
+  { "Asia/Tokyo", "JST-9" },
+  { "Australia/Sydney", "AEST-10AEDT,M10.1.0,M4.1.0/3" },
+  { "Pacific/Auckland", "NZST-12NZDT,M9.5.0,M4.1.0/3" },
+  { "UTC-12", "<-12>12" }, { "UTC-11", "<-11>11" }, { "UTC-10", "<-10>10" },
+  { "UTC-9", "<-09>9" },   { "UTC-8", "<-08>8" },   { "UTC-7", "<-07>7" },
+  { "UTC-6", "<-06>6" },   { "UTC-5", "<-05>5" },   { "UTC-4", "<-04>4" },
+  { "UTC-3", "<-03>3" },   { "UTC-2", "<-02>2" },   { "UTC-1", "<-01>1" },
+  { "UTC+1", "<+01>-1" },  { "UTC+2", "<+02>-2" },  { "UTC+3", "<+03>-3" },
+  { "UTC+4", "<+04>-4" },  { "UTC+5", "<+05>-5" },  { "UTC+6", "<+06>-6" },
+  { "UTC+7", "<+07>-7" },  { "UTC+8", "<+08>-8" },  { "UTC+9", "<+09>-9" },
+  { "UTC+10", "<+10>-10" },{ "UTC+11", "<+11>-11" },{ "UTC+12", "<+12>-12" },
+  { "UTC+13", "<+13>-13" },{ "UTC+14", "<+14>-14" },
+};
+const int TZ_COUNT = sizeof(TZ_TABLE) / sizeof(TZ_TABLE[0]);
 
 enum AlarmState { STATE_IDLE, STATE_INITIAL_ALARM, STATE_COOLDOWN, STATE_REMINDER_ALARM };
 AlarmState current_state = STATE_IDLE;
@@ -416,31 +452,71 @@ void checkIcinga() {
 
 // --- Time & business hours (time is taken from the HTTP "Date" header) -----
 
-// Parse an IMF-fixdate value, e.g. "Sat, 13 Jun 2026 07:30:00 GMT".
-void captureHttpDate(String d) {
-  d.trim();
-  if (d.startsWith("Date:")) { d = d.substring(5); d.trim(); }
-  if (d.length() < 25) return;
-  const char* days[7] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
-  String wd = d.substring(0, 3);
-  int w = -1; for (int i = 0; i < 7; i++) if (wd == days[i]) w = i;
-  if (w < 0) return;
-  int hh = d.substring(17, 19).toInt();
-  int mm = d.substring(20, 22).toInt();
-  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return;
-  cur_wday = w; cur_utc_hour = hh; cur_utc_min = mm; time_valid = true;
+const char* tzPosixFor(const String& name) {
+  for (int i = 0; i < TZ_COUNT; i++) if (name == TZ_TABLE[i].name) return TZ_TABLE[i].posix;
+  return "UTC0";
 }
 
-// True if the siren may sound now. Fails open until the time is known, so a
-// fresh boot never silently swallows alerts.
-bool alertsAllowedNow() {
-  if (!bh_enabled) return true;
-  if (!time_valid) return true;
-  int h = cur_utc_hour + tz_offset;
-  int w = cur_wday;
-  while (h >= 24) { h -= 24; w = (w + 1) % 7; }
-  while (h < 0)   { h += 24; w = (w + 6) % 7; }
-  int dayBit = 1 << ((w + 6) % 7);   // convert 0=Sun..6=Sat to bit0=Mon..bit6=Sun
+// Legacy v5.3 numeric UTC offset -> fixed zone name ("UTC", "UTC+2", "UTC-5").
+String tzNameForOffset(int hours) {
+  if (hours == 0) return "UTC";
+  return String(hours > 0 ? "UTC+" : "UTC-") + String(hours > 0 ? hours : -hours);
+}
+
+void applyTimeZone() {
+  setenv("TZ", tzPosixFor(tz_name), 1);
+  tzset();
+}
+
+// Days since 1970-01-01 for a proleptic Gregorian date (H. Hinnant's algorithm).
+long daysFromCivil(int y, int m, int d) {
+  y -= m <= 2;
+  long era = (y >= 0 ? y : y - 399) / 400;
+  long yoe = y - era * 400;
+  long doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + doe - 719468;
+}
+
+// Parse an IMF-fixdate value, e.g. "Sat, 13 Jun 2026 07:30:00 GMT", into a UTC epoch.
+bool parseHttpDate(const String& in, time_t& out) {
+  String d = in; d.trim();
+  if (d.startsWith("Date:")) { d = d.substring(5); d.trim(); }
+  if (d.length() < 25 || d[3] != ',') return false;
+  const char* months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+  String mon = d.substring(8, 11);
+  int m = -1;
+  for (int i = 0; i < 12; i++) if (strncmp(months + i * 3, mon.c_str(), 3) == 0) m = i + 1;
+  int day = d.substring(5, 7).toInt();
+  int year = d.substring(12, 16).toInt();
+  int hh = d.substring(17, 19).toInt(), mm = d.substring(20, 22).toInt(), ss = d.substring(23, 25).toInt();
+  if (m < 0 || day < 1 || day > 31 || year < 2000 || hh > 23 || mm > 59 || ss > 60) return false;
+  out = (time_t)daysFromCivil(year, m, day) * 86400 + hh * 3600 + mm * 60 + ss;
+  return true;
+}
+
+void captureHttpDate(String d) {
+  time_t e;
+  if (!parseHttpDate(d, e)) return;
+  sync_epoch = e; sync_millis = millis(); time_valid = true;
+}
+
+// UTC epoch at a given millis() reading (unsigned subtraction survives the 49.7-day wrap).
+time_t epochAt(unsigned long ms) {
+  return sync_epoch + (time_t)((uint32_t)(ms - sync_millis) / 1000UL);
+}
+
+bool localTm(struct tm& out) {
+  if (!time_valid) return false;
+  time_t now = epochAt(millis());
+  localtime_r(&now, &out);
+  return true;
+}
+
+// True if the local time falls inside any enabled business-hours block.
+bool scheduleAllows(const struct tm& lt) {
+  int dayBit = 1 << ((lt.tm_wday + 6) % 7);   // 0=Sun..6=Sat -> bit0=Mon..bit6=Sun
+  int h = lt.tm_hour;
   for (int i = 0; i < BH_BLOCKS; i++) {
     if (!(bh_days[i] & dayBit)) continue;          // block off or wrong day
     int s = bh_s[i], e = bh_e[i];
@@ -450,16 +526,21 @@ bool alertsAllowedNow() {
   return false;
 }
 
+// True if the siren may sound now. Fails open until the time is known, so a
+// fresh boot never silently swallows alerts.
+bool alertsAllowedNow() {
+  if (!bh_enabled) return true;
+  struct tm lt;
+  if (!localTm(lt)) return true;
+  return scheduleAllows(lt);
+}
+
 // Local time as "Www HH:MM" for the UI ("--" if unknown).
 String localTimeStr() {
-  if (!time_valid) return "--";
-  int h = cur_utc_hour + tz_offset;
-  int w = cur_wday;
-  while (h >= 24) { h -= 24; w = (w + 1) % 7; }
-  while (h < 0)   { h += 24; w = (w + 6) % 7; }
-  const char* days[7] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
-  char buf[12];
-  snprintf(buf, sizeof(buf), "%s %02d:%02d", days[w], h, cur_utc_min);
+  struct tm lt;
+  if (!localTm(lt)) return "--";
+  char buf[16];
+  strftime(buf, sizeof(buf), "%a %H:%M", &lt);
   return String(buf);
 }
 
@@ -842,8 +923,8 @@ void handleSave() {
   preferences.putInt("ethdis", eth_disabled ? 1 : 0);
   bh_enabled = (server.arg("bh_en").toInt() == 1);
   preferences.putInt("bh_en", bh_enabled ? 1 : 0);
-  tz_offset = constrain((int)server.arg("tz").toInt(), -12, 14);
-  preferences.putInt("tz", tz_offset);
+  String n_tzn = server.arg("tzn");
+  if (String(tzPosixFor(n_tzn)) != "UTC0" || n_tzn == "UTC") preferences.putString("tzn", n_tzn);
   for (int i = 0; i < BH_BLOCKS; i++) {
     int days = 0;
     for (int d = 0; d < 7; d++)
@@ -1034,7 +1115,10 @@ void handleRoot() {
     SEND_HTML(s);
   }
 
-  s = "<label>UTC offset for local time (hours):</label><input type='number' name='tz' min='-12' max='14' value='" + String(tz_offset) + "'>";
+  s = "<label>Time zone:</label><select name='tzn'>";
+  for (int i = 0; i < TZ_COUNT; i++)
+    s += "<option value='" + String(TZ_TABLE[i].name) + "' " + String(tz_name == TZ_TABLE[i].name ? "selected" : "") + ">" + TZ_TABLE[i].name + "</option>";
+  s += "</select>";
   s += "<small style='color:gray'>Device time now: " + localTimeStr() + "</small></div>";
   SEND_HTML(s);
 
@@ -1074,7 +1158,9 @@ void loadSettings() {
   confirm_threshold = preferences.getInt("thr", confirm_threshold);
   eth_disabled = (preferences.getInt("ethdis", eth_disabled ? 1 : 0) == 1);
   bh_enabled = (preferences.getInt("bh_en", bh_enabled ? 1 : 0) == 1);
-  tz_offset = preferences.getInt("tz", tz_offset);
+  tz_name = preferences.getString("tzn", "");
+  if (tz_name == "") tz_name = tzNameForOffset(preferences.getInt("tz", 0));  // v5.3 migration
+  applyTimeZone();
   for (int i = 0; i < BH_BLOCKS; i++) {
     bh_days[i] = preferences.getInt((String("bd") + i).c_str(), bh_days[i]);
     bh_s[i]    = preferences.getInt((String("bs") + i).c_str(), bh_s[i]);
