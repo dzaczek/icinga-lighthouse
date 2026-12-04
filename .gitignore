@@ -29,3 +29,5 @@ test-env/data/
 
 # PlatformIO build dir (build.sh / flash.sh)
 .build/
+test-env/esp32-sim/unit-tests
+.superpowers/

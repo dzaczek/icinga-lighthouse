@@ -33,11 +33,17 @@ public:
     ArduinoString operator+(const ArduinoString& rhs) { return ArduinoString(std::string(*this) + std::string(rhs)); }
     
     void trim() {
-         // simplistic trim
+        size_t b = find_first_not_of(" \t\r\n");
+        if (b == std::string::npos) { clear(); return; }
+        size_t e = find_last_not_of(" \t\r\n");
+        assign(substr(b, e - b + 1));
     }
-    int toInt() { return empty() ? 0 : std::stoi(*this); }
+    int toInt() { try { return empty() ? 0 : std::stoi(*this); } catch (...) { return 0; } }
+    int indexOf(char c, unsigned int from = 0) const { size_t p = find(c, from); return p == npos ? -1 : (int)p; }
+    int indexOf(const char* t, unsigned int from = 0) const { size_t p = find(t, from); return p == npos ? -1 : (int)p; }
     bool startsWith(const char* p) const { return rfind(p, 0) == 0; }
     bool startsWith(const std::string& p) const { return rfind(p, 0) == 0; }
+    bool endsWith(const char* p) const { std::string q(p); return size() >= q.size() && compare(size() - q.size(), q.size(), q) == 0; }
     // Arduino-style substring: [from, to) with to exclusive (vs std::substr len).
     ArduinoString substring(unsigned int from) const {
         return from <= size() ? ArduinoString(substr(from)) : ArduinoString();
@@ -94,6 +100,7 @@ typedef unsigned char byte;
 #define INPUT 0
 #define WL_CONNECTED 1
 #define WIFI_STA 1
+#define WIFI_AP_STA 3
 #define WIFI_POWER_11dBm 11
 #define HTTP_GET 0
 #define HTTP_POST 1 
@@ -116,6 +123,7 @@ public:
             exit(0);
         }).detach();
     }
+    unsigned long getFreeHeap() { return 200000; }
 };
 static ESPMock ESP;
 
@@ -134,9 +142,14 @@ inline void delay(unsigned long ms) {
 class SerialMock {
 public:
     void begin(int baud) { std::cout << "[Serial] Begin " << baud << std::endl; }
-    void println(const String& s) { std::cout << "[Serial] " << s << std::endl; }
-    void println(int i) { std::cout << "[Serial] " << i << std::endl; }
-    void print(const String& s) { std::cout << s; }
+    std::string out, in;          // tests: captured output / queued keyboard input
+    void println(const String& s) { out += std::string(s) + "\r\n"; std::cout << "[Serial] " << s << std::endl; }
+    void println(int i) { out += std::to_string(i) + "\r\n"; std::cout << "[Serial] " << i << std::endl; }
+    void print(const String& s) { out += s; std::cout << s; }
+    void print(const char* s) { out += s; std::cout << s; }
+    void print(char c) { out += c; std::cout << c; }
+    int available() { return (int)in.size(); }
+    int read() { if (in.empty()) return -1; int c = (unsigned char)in[0]; in.erase(0, 1); return c; }
 };
 static SerialMock Serial;
 
@@ -159,7 +172,13 @@ inline int digitalRead(int pin) { return pinStates[pin]; }
 // Mock WiFi
 class WiFiMock {
 public:
-    int status() { return WL_CONNECTED; }
+    int st = WL_CONNECTED;      // tests may change these
+    int stations = 0;
+    int reconnects = 0;
+    int status() { return st; }
+    int softAPgetStationNum() { return stations; }
+    std::string hostname;
+    bool setHostname(const char* h) { hostname = h; return true; }
     void disconnect(bool w) {}
     void disconnect() { disconnect(true); }
     void mode(int m) {}
@@ -170,9 +189,11 @@ public:
         delay(500);
         std::cout << "[WiFi] Connected!" << std::endl;
     }
-    void reconnect() {}
+    void reconnect() { reconnects++; }
     void softAP(const char* ssid, const char* pass) {}
+    void softAPdisconnect(bool w) {}
     String localIP() { return "127.0.0.1"; }
+    int RSSI() { return -50; }
 };
 static WiFiMock WiFi;
 
@@ -187,6 +208,7 @@ public:
     unsigned long getULong(const char* key, unsigned long def) { return store.count(key) ? std::stoul(store[key]) : def; }
     void putInt(const char* key, int val) { store[key] = std::to_string(val); }
     int getInt(const char* key, int def) { return store.count(key) ? std::stoi(store[key]) : def; }
+    bool clear() { store.clear(); return true; }
 };
 
 // Mock WebServer (real HTTP server via cpp-httplib)
@@ -276,8 +298,18 @@ public:
         resp_body_ += std::string(content);
     }
 
+    // Unit tests: form args without a live HTTP request.
+    std::map<std::string, std::string> test_args;
+    bool hasArg(const char* name) {
+        if (!name) return false;
+        if (!current_req_) return test_args.count(name) > 0;
+        return current_req_->has_param(name);
+    }
+    void send_P(int code, const char* type, const char* content) { send(code, type, String(content)); }
+
     String arg(const char* name) {
-        if (!current_req_ || !name) return "";
+        if (!name) return "";
+        if (!current_req_) { auto it = test_args.find(name); return it != test_args.end() ? String(it->second) : String(""); }
         if (current_req_->has_param(name)) {
             return current_req_->get_param_value(name);
         }
@@ -292,6 +324,9 @@ private:
     };
 
     void dispatch(const httplib::Request& req, httplib::Response& res, void (*fn)()) {
+        // One request at a time, like the ESP32's synchronous WebServer
+        // (current_req_ is shared; concurrent handlers would read each other's auth).
+        std::lock_guard<std::mutex> one(dispatch_mu_);
         current_req_ = &req;
         {
             std::lock_guard<std::mutex> lock(mu_);
@@ -341,6 +376,7 @@ private:
     std::vector<Route> routes_;
 
     std::mutex mu_;
+    std::mutex dispatch_mu_;
     int resp_status_ = 200;
     std::string resp_type_ = "text/plain";
     std::string resp_body_;
@@ -357,6 +393,7 @@ private:
 class Stream {
 public:
     virtual int read() = 0;
+    virtual int available() { return 0; }
     virtual ~Stream() {}
 };
 
@@ -365,6 +402,7 @@ class StringStream : public Stream {
     size_t pos = 0;
 public:
     StringStream(std::string s) : data(s) {}
+    int available() override { return (int)(data.size() - pos); }
     int read() override {
         if (pos < data.size()) return (unsigned char)data[pos++];
         return -1;
@@ -442,7 +480,7 @@ public:
 
             if(res != CURLE_OK) {
                 std::cout << "[HTTP] Error: " << curl_easy_strerror(res) << std::endl;
-                return 500;
+                return -1;   // like HTTPC_ERROR_CONNECTION_REFUSED on the ESP32
             }
 
             payload = readBuffer;
@@ -451,6 +489,8 @@ public:
         return 500;
     }
     
+    static String errorToString(int code) { return code == -1 ? String("connection refused") : String("error ") + String(code); }
+
     Stream& getStream() {
         if (stream) delete stream;
         stream = new StringStream(payload);
