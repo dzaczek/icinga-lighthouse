@@ -76,7 +76,7 @@ static void test_icinga_modes() {
 static void test_json_api() {
   wifi_ssid = "a\"b<c\\"; last_icinga_object_name = "Service: h!\"x\"";
   { DynamicJsonDocument d(4096); CHECK(!deserializeJson(d, statusJson()));   // status_json_escapes
-    CHECK(String((const char*)d["version"]) == "5.5.0");
+    CHECK(String((const char*)d["version"]) == "5.5.1");
     CHECK(String((const char*)d["object"]) == "Service: h!\"x\""); }
   { DynamicJsonDocument d(8192); String c = configJson(); CHECK(!deserializeJson(d, c));
     CHECK(String((const char*)d["ssid"]) == "a\"b<c\\");
@@ -272,6 +272,57 @@ static void test_error_log() {
   clearErrorLog(); icinga_mode = 0; icinga_url_custom = "";
 }
 
+// A server that holds every request for 3 s (Icinga hanging / unreachable).
+static httplib::Server g_slow;
+static void start_slow_icinga() {
+  static bool started = false; if (started) return; started = true;
+  g_slow.Get("/hang", [](const httplib::Request&, httplib::Response& r) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(3000)); r.set_content("[]", "application/json"); });
+  std::thread([] { g_slow.listen("127.0.0.1", 18081); }).detach();
+  for (int i = 0; i < 100 && !g_slow.is_running(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+}
+
+static void test_poll_worker() {
+  // The query runs in a worker; the main loop never waits for Icinga.
+  start_slow_icinga();
+  std::atomic<bool> stop{false};
+  std::thread worker([&] { while (!stop) { pollWorkerStep(); std::this_thread::sleep_for(std::chrono::milliseconds(5)); } });
+  poll_setup("http://127.0.0.1:18081/hang", "", "");
+  poll_state = POLL_IDLE; last_poll_time = millis() - 1000000;
+  unsigned long t0 = millis();
+  icingaPollTick();                                  // starts the poll, does not wait
+  CHECK(millis() - t0 < 100);
+  CHECK(poll_state != POLL_IDLE);
+  t0 = millis();
+  String s = statusJson();                           // panel answers while Icinga hangs
+  CHECK(millis() - t0 < 100 && s.length() > 10);
+  icingaPollTick();                                  // still busy: nothing new starts, nothing blocks
+  CHECK(millis() - t0 < 100);
+  for (int i = 0; i < 300 && poll_state != POLL_DONE; i++) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  CHECK(poll_state == POLL_DONE);
+  icingaPollTick();                                  // main loop applies the result
+  CHECK(poll_state == POLL_IDLE);
+  CHECK(icinga_reachable && fresh());
+  CHECK(millis() - last_poll_time < 200);            // next interval counts from the end of the poll
+  stop = true; worker.join();
+  icinga_mode = 0; icinga_url_svc = ""; icinga_url_host = "";
+}
+
+static void test_skip_dead_server() {
+  // A server that refused the connection is not asked again in the same cycle.
+  start_fake_icinga();
+  clearErrorLog();
+  poll_setup("http://127.0.0.1:1/svc", "http://127.0.0.1:1/host", ""); checkIcinga();
+  CHECK(err_count == 1);
+  CHECK(errAt(0).type == "Service" && errAt(0).what == "Connection error");
+  CHECK(!icinga_reachable); CHECK(!fresh());
+  // a different server is still asked
+  clearErrorLog();
+  poll_setup("http://127.0.0.1:1/svc", U("/ok"), ""); checkIcinga();
+  CHECK(err_count == 1); CHECK(!icinga_reachable);
+  clearErrorLog(); icinga_mode = 0; icinga_url_svc = ""; icinga_url_host = "";
+}
+
 static void test_simple_saves_derived_urls() {
   // Simple mode fills "More options": the derived URLs are what gets stored.
   preferences.store.clear();
@@ -459,6 +510,8 @@ static void test_console() {
 }
 
 int main() {
+  test_skip_dead_server();
+  test_poll_worker();
   test_ntp();
   test_alarm_phase();
   test_static_ip();

@@ -38,6 +38,7 @@
   #include <esp_timer.h>
   #include <ESPmDNS.h>
   #include <WiFiUdp.h>
+  #include <atomic>
   
   // Configuration for Real ESP32
   // ... (Wokwi or Physical)
@@ -62,7 +63,7 @@
 #define RELAY_ON  HIGH  
 #define RELAY_OFF LOW   
 
-#define FW_VERSION "5.5.0"
+#define FW_VERSION "5.5.1"
 #define DEVICE_HOSTNAME "lighthouse"   // DHCP hostname + mDNS name (lighthouse.local)
 
 Preferences preferences;
@@ -138,8 +139,26 @@ bool manual_override_active = false;
 String last_connection_status = "STARTUP";
 String last_icinga_object_name = "None";
 bool icinga_reachable = false;
-bool query_failed = false;         // last queryIcingaEndpoint() hit a transport/HTTP/JSON error
-String cur_query_url = "";         // URL of the query in progress (for the error log)
+String eth_cur_ip = "";            // Ethernet IP, cached so the panel never touches the W5500
+
+// One Icinga poll: a copy of the config in, the results out. The worker task
+// fills it without touching any global; applyPoll() moves the results into the
+// globals on the main loop, so the panel never waits for Icinga.
+struct PollErr { String type, what, url, detail; };
+struct PollCtx {
+  String url_svc, url_host, url_custom;
+  bool has_custom = false, eth = false, auth = false;
+  String user, pass;
+  bool failed = false;               // the last query hit a transport/HTTP/JSON error
+  String url;                        // URL of the query in progress (for the error log)
+  String dead_host;                  // host:port that failed to connect in this cycle
+  String status, object, next_check, date, custom_error;
+  bool problem = false, any_error = false, queried = false;
+  PollErr errs[4]; int n_err = 0;
+};
+enum { POLL_IDLE = 0, POLL_BUSY = 1, POLL_DONE = 2 };
+std::atomic<int> poll_state(POLL_IDLE);   // BUSY: the worker owns poll_job; DONE: main applies it
+PollCtx poll_job;
 
 // Recent Icinga query errors for the panel (ring buffer, newest at err_head).
 // A repeat of a listed error only bumps its count (and moves it to the top).
@@ -266,9 +285,16 @@ void handleApiStatus();
 void handleApiConfig();
 void checkIcinga();
 bool requireAuth();
-bool queryIcingaEndpoint(String url, String typeName);
-bool queryCustomEndpoint(String url);
-void logIcingaError(const String& type, const String& what, const String& detail);
+bool queryIcingaEndpoint(String url, String typeName, PollCtx& c);
+bool queryCustomEndpoint(PollCtx& c);
+void logIcingaError(const String& type, const String& what, const String& url, const String& detail);
+void pollErr(PollCtx& c, const String& type, const String& what, const String& detail);
+void applyPollIfDone();
+void icingaPollTick();
+void pollWorkerStep();
+PollCtx pollSnapshot();
+void runPoll(PollCtx& c);
+void applyPoll(const PollCtx& c);
 String readSnippet(Stream& s);
 void captureHttpDate(String d);
 void logLine(const String& s);
@@ -343,6 +369,10 @@ void setup() {
   // blocking path (two queries x (5 s TLS handshake + 4 s + 4 s timeouts)).
   esp_task_wdt_init(90, true);
   esp_task_wdt_add(NULL);
+  // Icinga queries run in their own task on core 0 (loop() is on core 1).
+  xTaskCreatePinnedToCore(icingaTask, "icinga", 12288, NULL, 1, NULL, 0);
+#else
+  std::thread([] { for (;;) { pollWorkerStep(); usleep(10000); } }).detach();
 #endif
 }
 
@@ -357,13 +387,15 @@ void loop() {
 
 #ifndef LINUX_SIM
   // Keep the Ethernet lease alive and track cable plug/unplug at runtime.
-  if (eth_present) {
+  // The W5500 is used by one task at a time: skip this while a poll owns it.
+  if (eth_present && poll_state.load() == POLL_IDLE) {
     static unsigned long last_eth_check = 0;
     if (current_millis - last_eth_check > 3000) {
       last_eth_check = current_millis;
       Ethernet.maintain();
-      eth_active = (Ethernet.linkStatus() == LinkON) &&
-                   (Ethernet.localIP() != IPAddress(0, 0, 0, 0));
+      IPAddress ip = Ethernet.localIP();
+      eth_active = (Ethernet.linkStatus() == LinkON) && (ip != IPAddress(0, 0, 0, 0));
+      eth_cur_ip = ip.toString();
     }
   }
 #endif
@@ -401,18 +433,11 @@ void loop() {
     WiFi.softAPdisconnect(true);
     config_ap_active = false;
   }
+  applyPollIfDone();
   if (!ap_mode) {
     if (networkUp()) {
-       maintainNtp();
-       // Adaptive cadence: while a fresh problem is still being confirmed
-       // (count between 1 and threshold-1) poll fast, so we don't wait a full
-       // poll_interval for the next confirmation. Otherwise use the normal rate.
-       bool confirming = (alarm_confirm_count > 0 && alarm_confirm_count < confirm_threshold);
-       unsigned long effective_interval = confirming ? recheck_interval_ms : poll_interval_ms;
-       if (current_millis - last_poll_time >= effective_interval) {
-         last_poll_time = current_millis;
-         checkIcinga();
-       }
+       if (poll_state.load() == POLL_IDLE) maintainNtp();   // NTP may use the W5500 too
+       icingaPollTick();
     } else {
        last_connection_status = eth_present ? "ETH no link" : "No WiFi";
        icinga_reachable = false;
@@ -468,66 +493,126 @@ void applyPollResult(bool problem, bool error) {
   is_alarm_active = (alarm_confirm_count >= confirm_threshold);
 }
 
-void checkIcinga() {
-  bool has_svc  = icinga_url_svc.length() > 5;
-  bool has_host = icinga_url_host.length() > 5;
-  bool has_custom = (icinga_mode == 1 && icinga_url_custom.length() > 5);
+// Adaptive cadence: while a fresh problem is still being confirmed (count
+// between 1 and threshold-1) poll fast, so we don't wait a full poll_interval
+// for the next confirmation. The interval counts from the end of the last poll.
+void applyPollIfDone() {
+  if (poll_state.load() != POLL_DONE) return;
+  applyPoll(poll_job);
+  last_poll_time = millis();
+  poll_state.store(POLL_IDLE);
+}
+
+void icingaPollTick() {
+  applyPollIfDone();
+  if (poll_state.load() != POLL_IDLE) return;
+  bool confirming = (alarm_confirm_count > 0 && alarm_confirm_count < confirm_threshold);
+  unsigned long effective_interval = confirming ? recheck_interval_ms : poll_interval_ms;
+  if (millis() - last_poll_time < effective_interval) return;
+  poll_job = pollSnapshot();
+  poll_state.store(POLL_BUSY);       // the worker task picks it up
+}
+
+// Worker side: run a handed-over poll. Touches only poll_job.
+void pollWorkerStep() {
+  if (poll_state.load() != POLL_BUSY) return;
+  runPoll(poll_job);
+  poll_state.store(POLL_DONE);
+}
+
+#ifndef LINUX_SIM
+// Icinga queries live here (core 0), so DNS/TCP/TLS waits never stall loop().
+void icingaTask(void* arg) {
+  esp_task_wdt_add(NULL);
+  for (;;) {
+    esp_task_wdt_reset();
+    pollWorkerStep();
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+#endif
+
+PollCtx pollSnapshot() {
+  PollCtx c;
+  c.url_svc = icinga_url_svc; c.url_host = icinga_url_host; c.url_custom = icinga_url_custom;
+  c.has_custom = (icinga_mode == 1);
+  c.eth = eth_active;
+  c.auth = icinga_auth; c.user = icinga_user; c.pass = icinga_pass;
+  return c;
+}
+
+// The queries of one poll. Runs in the worker task: results go into c only.
+void runPoll(PollCtx& c) {
+  bool has_svc  = c.url_svc.length() > 5;
+  bool has_host = c.url_host.length() > 5;
+  bool has_custom = (c.has_custom && c.url_custom.length() > 5);
   // With no services/hosts URL, the custom query is the (required) source.
   bool custom_required = has_custom && !has_svc && !has_host;
-
-  bool any_error = false, queried = false;
   bool service_alarm = false, host_alarm = false, custom_alarm = false;
 
   if (has_svc) {
 #ifndef LINUX_SIM
     esp_task_wdt_reset();
 #endif
-    service_alarm = queryIcingaEndpoint(icinga_url_svc, "Service");
-    any_error |= query_failed; queried = true;
+    service_alarm = queryIcingaEndpoint(c.url_svc, "Service", c);
+    c.any_error |= c.failed; c.queried = true;
   }
   if (!service_alarm && has_host) {
 #ifndef LINUX_SIM
     esp_task_wdt_reset();
 #endif
-    host_alarm = queryIcingaEndpoint(icinga_url_host, "Host");
-    any_error |= query_failed; queried = true;
+    host_alarm = queryIcingaEndpoint(c.url_host, "Host", c);
+    c.any_error |= c.failed; c.queried = true;
   }
   if (custom_required) {
 #ifndef LINUX_SIM
     esp_task_wdt_reset();
 #endif
-    custom_alarm = queryIcingaEndpoint(icinga_url_custom, "Custom");
-    any_error |= query_failed; queried = true;
-    custom_error = "";
+    custom_alarm = queryIcingaEndpoint(c.url_custom, "Custom", c);
+    c.any_error |= c.failed; c.queried = true;
   } else if (has_custom && !service_alarm && !host_alarm) {
 #ifndef LINUX_SIM
     esp_task_wdt_reset();
 #endif
-    custom_alarm = queryCustomEndpoint(icinga_url_custom);   // optional: warning only
-  } else {
-    custom_error = "";
+    custom_alarm = queryCustomEndpoint(c);   // optional: warning only
   }
 
-  if (!queried) { any_error = true; last_connection_status = "No Icinga URL"; }
+  if (!c.queried) { c.any_error = true; c.status = "No Icinga URL"; }
+  c.problem = service_alarm || host_alarm || custom_alarm;
+}
 
-  bool problem = service_alarm || host_alarm || custom_alarm;
+// Main loop side: move a finished poll into the globals.
+void applyPoll(const PollCtx& c) {
+  for (int i = 0; i < c.n_err; i++)
+    logIcingaError(c.errs[i].type, c.errs[i].what, c.errs[i].url, c.errs[i].detail);
+  if (c.date != "") captureHttpDate(c.date);   // keep device clock fresh
+  last_connection_status = c.status;
+  custom_error = c.custom_error;
+  if (c.problem) { last_icinga_object_name = c.object; last_next_check = c.next_check; }
 
   // The siren only arms once the problem has been confirmed N polls in a row.
-  applyPollResult(problem, any_error);
+  applyPollResult(c.problem, c.any_error);
 
   // Reachability and data freshness come only from this poll's overall outcome
   // (not from whichever query ran last): data is fresh when every required query
   // succeeded, or when a problem was actually read. Otherwise the data watchdog
   // in loop() eventually flags "Data Timeout".
-  icinga_reachable = !any_error || problem;
-  if (!any_error || problem) {
+  icinga_reachable = !c.any_error || c.problem;
+  if (!c.any_error || c.problem) {
     last_successful_data_time = millis();
     is_network_error = false;
   }
 
-  logLine("[checkIcinga] problem=" + String(problem ? 1 : 0) +
+  logLine("[checkIcinga] problem=" + String(c.problem ? 1 : 0) +
                  " confirm=" + String(alarm_confirm_count) + "/" + String(confirm_threshold) +
-                 " alarm=" + String(is_alarm_active ? 1 : 0) + (any_error ? " error" : ""));
+                 " alarm=" + String(is_alarm_active ? 1 : 0) + (c.any_error ? " error" : ""));
+}
+
+// One poll, start to finish, on the calling thread (tests).
+void checkIcinga() {
+  PollCtx c = pollSnapshot();
+  runPoll(c);
+  applyPoll(c);
 }
 
 // --- Time & business hours (time is taken from the HTTP "Date" header) -----
@@ -694,10 +779,10 @@ String localTimeStr() {
 //   [ { "name":.., "display_name":.., "host":{"display_name":..},
 //       "state":{"soft_state":2,"next_check":"2026-..+00:00",..} }, .. ]
 
-// Parses the problem array from a body stream. Fills last_icinga_object_name /
-// last_next_check; returns true if at least one problem is present. Keeps only
+// Parses the problem array from a body stream. Fills c.object /
+// c.next_check; returns true if at least one problem is present. Keeps only
 // the few fields we need (objects are huge), so memory stays small.
-bool applyProblemJson(SnipStream& stream, String typeName) {
+bool applyProblemJson(SnipStream& stream, String typeName, PollCtx& c) {
   StaticJsonDocument<256> filter;
   filter[0]["name"] = true;
   filter[0]["display_name"] = true;
@@ -711,18 +796,18 @@ bool applyProblemJson(SnipStream& stream, String typeName) {
   DeserializationError error =
       deserializeJson(doc, stream, DeserializationOption::Filter(filter));
   if (error) {
-    query_failed = true; last_connection_status = "JSON err (" + typeName + ")";
+    c.failed = true; c.status = "JSON err (" + typeName + ")";
     readSnippet(stream);   // pull the rest of the excerpt through the tee
-    logIcingaError(typeName, String("JSON error: ") + error.c_str(), stream.snip);
+    pollErr(c, typeName, String("JSON error: ") + error.c_str(), stream.snip);
     return false;
   }
 
   // With a filter, ArduinoJson skips non-JSON input (e.g. an HTML login page)
   // and reports Ok + null: anything that is not an array is a failed query.
   if (!doc.is<JsonArray>()) {
-    query_failed = true; last_connection_status = "Not JSON (" + typeName + ")";
+    c.failed = true; c.status = "Not JSON (" + typeName + ")";
     readSnippet(stream);
-    logIcingaError(typeName, "Not JSON (login page? wrong URL?)", stream.snip);
+    pollErr(c, typeName, "Not JSON (login page? wrong URL?)", stream.snip);
     return false;
   }
   JsonArray arr = doc.as<JsonArray>();
@@ -733,18 +818,18 @@ bool applyProblemJson(SnipStream& stream, String typeName) {
   const char* hn = o["host"]["display_name"] | "";
   String label = String(dn);
   if (typeName == "Service" && hn[0] != '\0') label = String(hn) + "!" + String(dn);
-  last_icinga_object_name = typeName + ": " + label;
-  last_next_check = String((const char*)(o["state"]["next_check"] | ""));
+  c.object = typeName + ": " + label;
+  c.next_check = String((const char*)(o["state"]["next_check"] | ""));
   return true;
 }
 
 #ifndef LINUX_SIM
 // HTTP GET over the W5500 (the WIZnet EthernetClient has its own TCP stack and
 // can't go through HTTPClient). http:// only — icingadb-web is plain HTTP.
-bool queryViaEthernet(String url, String typeName) {
+bool queryViaEthernet(String url, String typeName, PollCtx& c) {
   if (!url.startsWith("http://")) {
-    query_failed = true; last_connection_status = "ETH needs http";
-    logIcingaError(typeName, "Ethernet supports http:// only", "");
+    c.failed = true; c.status = "ETH needs http";
+    pollErr(c, typeName, "Ethernet supports http:// only", "");
     return false;
   }
   String rest = url.substring(7);
@@ -758,15 +843,15 @@ bool queryViaEthernet(String url, String typeName) {
   EthernetClient client;
   client.setTimeout(4000);
   if (!client.connect(host.c_str(), port)) {
-    last_connection_status = "ETH conn fail"; icinga_reachable = false; query_failed = true;
-    logIcingaError(typeName, "Connection error", "Ethernet connect to " + host + ":" + String(port) + " failed");
+    c.status = "ETH conn fail"; c.failed = true; c.dead_host = hostOf(url);
+    pollErr(c, typeName, "Connection error", "Ethernet connect to " + host + ":" + String(port) + " failed");
     return false;
   }
 
   client.print(String("GET ") + path + " HTTP/1.0\r\n");
   client.print("Host: " + host + "\r\n");
-  if (icinga_auth)
-    client.print("Authorization: Basic " + base64Encode(icinga_user + ":" + icinga_pass) + "\r\n");
+  if (c.auth)
+    client.print("Authorization: Basic " + base64Encode(c.user + ":" + c.pass) + "\r\n");
   client.print("Accept: application/json\r\n");
   client.print("Connection: close\r\n\r\n");
 
@@ -783,37 +868,45 @@ bool queryViaEthernet(String url, String typeName) {
     if ((long)(millis() - headerDeadline) >= 0) { headerTimeout = true; break; }
     String line = client.readStringUntil('\n');
     if (line.length() == 0 || line == "\r") break;
-    if (line.startsWith("Date:")) captureHttpDate(line);
+    if (line.startsWith("Date:")) c.date = line;
   }
 
   if (headerTimeout) {
-    last_connection_status = "ETH header timeout";
-    icinga_reachable = false; query_failed = true;
-    logIcingaError(typeName, "Header timeout", "");
+    c.status = "ETH header timeout"; c.failed = true; c.dead_host = hostOf(url);
+    pollErr(c, typeName, "Header timeout", "");
     client.stop(); return false;
   }
 
   if (code != 200) {
-    last_connection_status = "ETH HTTP " + String(code);
-    icinga_reachable = false; query_failed = true;
-    logIcingaError(typeName, "HTTP " + String(code), readSnippet(client));
+    c.status = "ETH HTTP " + String(code); c.failed = true;
+    pollErr(c, typeName, "HTTP " + String(code), readSnippet(client));
     client.stop(); return false;
   }
-  icinga_reachable = true; last_connection_status = "OK (200/eth)";
+  c.status = "OK (200/eth)";
   SnipStream body(client);
-  bool res = applyProblemJson(body, typeName);
+  bool res = applyProblemJson(body, typeName, c);
   client.stop();
   return res;
 }
 #endif
 
-bool queryIcingaEndpoint(String url, String typeName) {
-  query_failed = false;
-  cur_query_url = url;
+// host:port of a URL ("http://ic:8080/x" -> "ic:8080").
+String hostOf(const String& url) {
+  int s = url.indexOf("://");
+  String r = (s < 0) ? url : url.substring(s + 3);
+  int slash = r.indexOf('/');
+  return (slash < 0) ? r : r.substring(0, slash);
+}
+
+bool queryIcingaEndpoint(String url, String typeName, PollCtx& c) {
+  c.failed = false;
+  c.url = url;
   if (url == "") return false;
+  // The server already failed to connect in this poll: don't wait on it again.
+  if (c.dead_host != "" && hostOf(url) == c.dead_host) { c.failed = true; return false; }
 
 #ifndef LINUX_SIM
-  if (eth_active) return queryViaEthernet(url, typeName);
+  if (c.eth) return queryViaEthernet(url, typeName, c);
 #endif
 
   // WiFi / sim path via HTTPClient. WiFiClientSecure derives from WiFiClient,
@@ -836,12 +929,11 @@ bool queryIcingaEndpoint(String url, String typeName) {
   http.setTimeout(4000);
 
   if (!http.begin(*client, url)) {
-    last_connection_status = "Conn Fail (" + typeName + ")";
-    icinga_reachable = false; query_failed = true;
-    logIcingaError(typeName, "Connection error", "invalid URL");
+    c.status = "Conn Fail (" + typeName + ")"; c.failed = true;
+    pollErr(c, typeName, "Connection error", "invalid URL");
     return false;
   }
-  if (icinga_auth) http.setAuthorization(icinga_user.c_str(), icinga_pass.c_str());
+  if (c.auth) http.setAuthorization(c.user.c_str(), c.pass.c_str());
   http.addHeader("Accept", "application/json");
   const char* dateHdr[] = { "Date" };
   http.collectHeaders(dateHdr, 1);
@@ -849,16 +941,15 @@ bool queryIcingaEndpoint(String url, String typeName) {
   int httpCode = http.GET();
   bool result = false;
   if (httpCode == HTTP_CODE_OK) {
-    icinga_reachable = true;
-    last_connection_status = "OK (200)";
-    captureHttpDate(http.header("Date"));   // keep device clock fresh
+    c.status = "OK (200)";
+    c.date = http.header("Date");          // applied on the main loop
     SnipStream body(http.getStream());
-    result = applyProblemJson(body, typeName);
+    result = applyProblemJson(body, typeName, c);
   } else {
-    last_connection_status = "HTTP " + String(httpCode);
-    icinga_reachable = false; query_failed = true;
-    if (httpCode < 0) logIcingaError(typeName, "Connection error", HTTPClient::errorToString(httpCode));
-    else              logIcingaError(typeName, "HTTP " + String(httpCode), readSnippet(http.getStream()));
+    c.status = "HTTP " + String(httpCode); c.failed = true;
+    if (httpCode < 0) { c.dead_host = hostOf(url);
+                        pollErr(c, typeName, "Connection error", HTTPClient::errorToString(httpCode)); }
+    else              pollErr(c, typeName, "HTTP " + String(httpCode), readSnippet(http.getStream()));
   }
   http.end();
   return result;
@@ -867,12 +958,19 @@ bool queryIcingaEndpoint(String url, String typeName) {
 void clearErrorLog() { err_head = 0; err_count = 0; }
 const ErrEntry& errAt(int i) { return err_log[(err_head - i + ERR_LOG_N) % ERR_LOG_N]; }
 
-void logIcingaError(const String& type, const String& what, const String& detail) {
+// Worker side: note an error; applyPoll() adds it to the log on the main loop.
+void pollErr(PollCtx& c, const String& type, const String& what, const String& detail) {
+  if (c.n_err >= 4) return;
+  PollErr& e = c.errs[c.n_err++];
+  e.type = type; e.what = what; e.url = c.url; e.detail = detail;
+}
+
+void logIcingaError(const String& type, const String& what, const String& url, const String& detail) {
   String when = time_valid ? localTimeStr() : ("uptime " + getUptimeStr());
   // Same error already listed -> bump its count and move it to the top.
   for (int i = 0; i < err_count; i++) {
     ErrEntry& m = err_log[(err_head - i + ERR_LOG_N) % ERR_LOG_N];
-    if (m.type == type && m.what == what && m.url == cur_query_url) {
+    if (m.type == type && m.what == what && m.url == url) {
       ErrEntry e = m;
       e.count++; e.when = when; e.detail = detail;
       for (int j = i; j > 0; j--)
@@ -883,9 +981,9 @@ void logIcingaError(const String& type, const String& what, const String& detail
   }
   if (err_count > 0) err_head = (err_head + 1) % ERR_LOG_N;
   ErrEntry& e = err_log[err_head];
-  e.when = when; e.type = type; e.what = what; e.url = cur_query_url; e.detail = detail; e.count = 1;
+  e.when = when; e.type = type; e.what = what; e.url = url; e.detail = detail; e.count = 1;
   if (err_count < ERR_LOG_N) err_count++;
-  logLine("[icinga-error] " + type + " " + what + " " + cur_query_url + " " + detail);
+  logLine("[icinga-error] " + type + " " + what + " " + url + " " + detail);
 }
 
 // First bytes of an error response body (Icinga's message), printable only.
@@ -906,12 +1004,11 @@ String readSnippet(Stream& s) {
 
 // The custom query is optional: its failure is only a warning (custom_error) and
 // never changes reachability / connection status, which come from svc + host.
-bool queryCustomEndpoint(String url) {
-  String st = last_connection_status;
-  bool reach = icinga_reachable;
-  bool problem = queryIcingaEndpoint(url, "Custom");
-  custom_error = query_failed ? last_connection_status : "";
-  last_connection_status = st; icinga_reachable = reach;
+bool queryCustomEndpoint(PollCtx& c) {
+  String st = c.status;
+  bool problem = queryIcingaEndpoint(c.url_custom, "Custom", c);
+  c.custom_error = c.failed ? c.status : "";
+  c.status = st;
   return problem;
 }
 
@@ -1027,6 +1124,7 @@ bool setupEthernet() {
   if (!eth_present) { last_connection_status = "No W5500"; return false; }
 
   eth_active = (ok == 1) && (Ethernet.linkStatus() != LinkOFF);
+  eth_cur_ip = Ethernet.localIP().toString();
   last_connection_status = eth_active ? "ETH up"
                          : (Ethernet.linkStatus() == LinkOFF ? "ETH no link" : "ETH no DHCP");
   return eth_active;
@@ -1054,7 +1152,7 @@ bool networkUp() {
 
 String localIPStr() {
 #ifndef LINUX_SIM
-  if (eth_active) return Ethernet.localIP().toString();
+  if (eth_active) return eth_cur_ip;
 #endif
   return WiFi.localIP().toString();
 }
